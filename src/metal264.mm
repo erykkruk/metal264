@@ -4,6 +4,7 @@
 #include "../include/metal264.h"
 #include "cavlc.h"
 #include "deblock.h"
+#include "intra.h"
 #include "kernels_source.h"
 #include <algorithm>
 #include <chrono>
@@ -12,9 +13,9 @@
 #include <memory>
 #include <string>
 namespace {
-const int MIN_QP = 18, MAX_QP = 51, FIRST_QP = 28, KEYFRAME_QP_BONUS = 4, MAX_QP_STEP = 4, REGULAR_KEYFRAMES_S = 4, MAX_TRIES = 4;
-const double MAX_FRAME_BUDGETS = 6, MAX_KEYFRAME_BUDGETS = 10, MAX_REGULAR_KEYFRAME_BUDGETS = 15, KEYFRAME_MARGIN = 0.9; // a larger frame than this many average ones stalls a viewer on a constant-rate link
-const float DEFAULT_AQ = 0.3f;
+const int MIN_QP = 18, MAX_QP = 51, FIRST_QP = 28, KEYFRAME_QP_BONUS = 8, MAX_QP_STEP = 4, REGULAR_KEYFRAMES_S = 4, MAX_TRIES = 4;
+const double MAX_FRAME_BUDGETS = 6, MAX_KEYFRAME_BUDGETS = 10, MAX_REGULAR_KEYFRAME_BUDGETS = 20, KEYFRAME_MARGIN = 0.9; // a larger frame than this many average ones stalls a viewer on a constant-rate link
+const float DEFAULT_AQ = 0.3f, DEFAULT_STILL = 1.0f;
 const int CHROMA_QP[52] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39};
 double qstep(double qp) { return std::pow(2.0, (qp - 4) / 6); }
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -51,14 +52,14 @@ struct RateControl {
 
 // The device and compiled kernels, shared by every encoder in the process.
 struct Context {
-    id<MTLDevice> dev = nil; id<MTLComputePipelineState> classify, args, interpolate, inter, choose_intra4, intra, stage_nv12, stage_bgra; std::string error;
+    id<MTLDevice> dev = nil; id<MTLComputePipelineState> classify, args, interpolate, inter, choose_intra4, prepare_intra, stage_nv12, stage_bgra; std::string error;
     Context() {
         dev = MTLCreateSystemDefaultDevice(); if (!dev) { error = "no Metal device"; return; }
         NSError *err = nil; id<MTLLibrary> lib = [dev newLibraryWithSource:@(KERNELS_SOURCE) options:[MTLCompileOptions new] error:&err]; if (!lib) { error = err.localizedDescription.UTF8String; return; }
         auto pipe = [&](NSString *name) {
             NSError *e = nil; id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
             if (!p) error = e.localizedDescription.UTF8String; return p; };
-        classify = pipe(@"classify"); args = pipe(@"indirect_args"); interpolate = pipe(@"interpolate"); inter = pipe(@"encode_inter"); choose_intra4 = pipe(@"choose_intra4"); intra = pipe(@"encode_intra");
+        classify = pipe(@"classify"); args = pipe(@"indirect_args"); interpolate = pipe(@"interpolate"); inter = pipe(@"encode_inter"); choose_intra4 = pipe(@"choose_intra4"); prepare_intra = pipe(@"prepare_intra");
         stage_nv12 = pipe(@"stage_nv12"); stage_bgra = pipe(@"stage_bgra");
     }
 };
@@ -66,22 +67,23 @@ const Context &context() { static const Context c; return c; }
 }
 struct m264_encoder {
     m264_config cfg; int mbw, mbh, w, h, cur = 0, frame_num = 0, idr_id = 0; int64_t frames = 0;
-    id<MTLCommandQueue> queue; id<MTLBuffer> src, rec[2], mbs[2], coefs, count, list, indirect, planes, choice; std::unique_ptr<Cavlc> cavlc; RateControl rc;
+    id<MTLCommandQueue> queue; id<MTLBuffer> source[2], rec[2], mbs[2], coefs, count, list, indirect, planes, choice; std::unique_ptr<Cavlc> cavlc; RateControl rc;
     id<MTLCommandBuffer> pending = nil; bool idr = false; int qp = 0;
 };
-void m264_default_config(m264_config *c) { *c = {1920, 1080, 30, 4500, 0, 1, DEFAULT_AQ, 0}; }
+void m264_default_config(m264_config *c) { *c = {1920, 1080, 30, 4500, 0, 1, DEFAULT_AQ, DEFAULT_STILL, 0}; }
 m264_encoder *m264_create(const m264_config *cfg, char *error, size_t error_size) {
     auto fail = [&](const char *why) -> m264_encoder * { if (error && error_size) snprintf(error, error_size, "%s", why); return nullptr; };
     if (cfg->width < 32 || cfg->height < 32 || cfg->width > 4096 || cfg->height > 2304 || (cfg->width | cfg->height) & 1) return fail("unsupported size");
     if (cfg->fps < 1 || cfg->fps > 240 || (cfg->fixed_qp ? cfg->fixed_qp < MIN_QP || cfg->fixed_qp > MAX_QP : cfg->bitrate_kbps < 50)) return fail("unsupported rate");
     if (!(cfg->aq_strength >= 0 && cfg->aq_strength <= 3)) return fail("unsupported aq_strength");
+    if (!(cfg->still_strength >= 0 && cfg->still_strength <= 3)) return fail("unsupported still_strength");
     @autoreleasepool {
         const Context &g = context(); if (!g.error.empty()) return fail(g.error.c_str());
         auto e = std::make_unique<m264_encoder>(); e->cfg = *cfg; e->mbw = (cfg->width + 15) / 16; e->mbh = (cfg->height + 15) / 16; e->w = e->mbw * 16; e->h = e->mbh * 16;
         size_t luma = size_t(e->w) * size_t(e->h), pic = luma * 3 / 2, n = size_t(e->mbw * e->mbh); bool ok = true; e->queue = [g.dev newCommandQueue];
         auto buf = [&](size_t size, MTLResourceOptions mode) { id<MTLBuffer> b = [g.dev newBufferWithLength:size options:mode]; ok = ok && b; return b; };
-        e->src = buf(pic, MTLResourceStorageModeShared); e->coefs = buf(n * COEF_PER_MB * 2, MTLResourceStorageModeShared); e->count = buf(4, MTLResourceStorageModeShared);
-        e->list = buf(n * 4, MTLResourceStorageModePrivate); e->indirect = buf(24, MTLResourceStorageModePrivate); e->planes = buf(luma * 4, MTLResourceStorageModePrivate); e->choice = buf(n * 64, MTLResourceStorageModePrivate);
+        for (auto &s : e->source) s = buf(pic, MTLResourceStorageModeShared); e->coefs = buf(n * COEF_PER_MB * 2, MTLResourceStorageModeShared); e->count = buf(4, MTLResourceStorageModeShared);
+        e->list = buf(n * 4, MTLResourceStorageModePrivate); e->indirect = buf(24, MTLResourceStorageModePrivate); e->planes = buf(luma * 4, MTLResourceStorageModePrivate); e->choice = buf(n * 64, MTLResourceStorageModeShared);
         for (int i = 0; i < 2; i++) { e->rec[i] = buf(pic, MTLResourceStorageModeShared); e->mbs[i] = buf(n * sizeof(Macroblock), MTLResourceStorageModeShared); }
         if (!ok || !e->queue) return fail("out of memory");
         e->cavlc = std::make_unique<Cavlc>(Cavlc::Stream{cfg->width, cfg->height, cfg->fps, e->mbw, e->mbh}); m264_set_bitrate(e.get(), cfg->bitrate_kbps); return e.release();
@@ -100,20 +102,16 @@ static void stage_plane(uint8_t *dst, int w, int h, const uint8_t *src, size_t s
         for (int x = sw; x < w; x++) d[x] = d[x - px];
     }
 }
-static FrameParams frame_params(const m264_encoder *e) { return {e->w, e->h, e->mbw, e->mbh, e->cfg.width, e->cfg.height, e->qp, 0, 0, 0, e->cfg.aq_strength}; }
+static FrameParams frame_params(const m264_encoder *e) { return {e->w, e->h, e->mbw, e->mbh, e->cfg.width, e->cfg.height, e->qp, 0, 0, e->cfg.aq_strength, e->cfg.still_strength}; }
 // One serial encoder: every dispatch sees the results of the one before.
 static void encode_picture(m264_encoder *e, id<MTLComputeCommandEncoder> c) {
     const Context &g = context(); int ref = e->cur, cur = e->cur ^ 1; FrameParams p = frame_params(e); *(uint32_t *)e->count.contents = 0;
-    id<MTLBuffer> bind[] = {e->src, e->rec[ref], e->rec[cur], e->mbs[cur], e->count, e->list, e->coefs, e->mbs[ref], e->planes, e->indirect, e->choice};
-    for (int i = 0; i < 11; i++) [c setBuffer:bind[i] offset:0 atIndex:NSUInteger(i + 1)];
+    id<MTLBuffer> bind[] = {e->source[cur], e->rec[ref], e->rec[cur], e->mbs[cur], e->count, e->list, e->coefs, e->mbs[ref], e->planes, e->indirect, e->choice, e->source[ref]};
+    for (int i = 0; i < 12; i++) [c setBuffer:bind[i] offset:0 atIndex:NSUInteger(i + 1)];
     [c setBytes:&p length:sizeof p atIndex:0]; MTLSize group = MTLSizeMake(32, 1, 1), one = MTLSizeMake(1, 1, 1);
     if (e->idr) {
         [c setComputePipelineState:g.choose_intra4]; [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw * 4), NSUInteger(e->mbh * 4), 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-        [c setComputePipelineState:g.intra];
-        for (p.diagonal = 0; p.diagonal < e->mbw + e->mbh - 1; p.diagonal++) {
-            int first = std::max(0, p.diagonal - e->mbh + 1), last = std::min(e->mbw - 1, p.diagonal);
-            [c setBytes:&p length:sizeof p atIndex:0]; [c dispatchThreads:MTLSizeMake(NSUInteger(last - first + 1), 1, 1) threadsPerThreadgroup:group];
-        }
+        [c setComputePipelineState:g.prepare_intra]; [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
         return;
     }
     [c setComputePipelineState:g.classify]; [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
@@ -129,7 +127,7 @@ static void submit(m264_encoder *e, id<MTLCommandBuffer> cb, id<MTLComputeComman
 int m264_submit_nv12(m264_encoder *e, const uint8_t *y, size_t ys, const uint8_t *uv, size_t uvs, int force) {
     if (e->pending) return -1;
     @autoreleasepool {
-        begin(e, force); uint8_t *s = (uint8_t *)e->src.contents;
+        begin(e, force); uint8_t *s = (uint8_t *)e->source[e->cur ^ 1].contents;
         stage_plane(s, e->w, e->h, y, ys, e->cfg.width, e->cfg.height, 1); stage_plane(s + e->w * e->h, e->w, e->h / 2, uv, uvs, e->cfg.width, e->cfg.height / 2, 2);
         id<MTLCommandBuffer> cb = [e->queue commandBuffer]; submit(e, cb, [cb computeCommandEncoder]); return 0;
     }
@@ -144,7 +142,7 @@ int m264_submit_pixel_buffer(m264_encoder *e, CVPixelBufferRef pixels, int force
             d.usage = MTLTextureUsageShaderRead; tex[i] = [g.dev newTextureWithDescriptor:d iosurface:surface plane:NSUInteger(i)]; if (!tex[i]) return -1;
         }
         begin(e, force); FrameParams p = frame_params(e); id<MTLCommandBuffer> cb = [e->queue commandBuffer]; id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
-        [c setComputePipelineState:bgra ? g.stage_bgra : g.stage_nv12]; [c setBytes:&p length:sizeof p atIndex:0]; [c setBuffer:e->src offset:0 atIndex:1]; [c setTexture:tex[0] atIndex:0]; if (!bgra) [c setTexture:tex[1] atIndex:1];
+        [c setComputePipelineState:bgra ? g.stage_bgra : g.stage_nv12]; [c setBytes:&p length:sizeof p atIndex:0]; [c setBuffer:e->source[e->cur ^ 1] offset:0 atIndex:1]; [c setTexture:tex[0] atIndex:0]; if (!bgra) [c setTexture:tex[1] atIndex:1];
         [c dispatchThreads:MTLSizeMake(NSUInteger(e->w / 2), NSUInteger(e->h / 2), 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)]; submit(e, cb, c); return 0;
     }
 }
@@ -158,6 +156,7 @@ int m264_receive(m264_encoder *e, m264_packet *pkt) {
             id<MTLCommandBuffer> cb = e->pending; [cb waitUntilCompleted]; e->pending = nil;
             if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"metal264: %@", cb.error); return -1; }
             gpu += (cb.GPUEndTime - cb.GPUStartTime) * 1000; double t = now_ms();
+            if (e->idr) reconstruct_intra((const uint8_t *)e->source[cur].contents, (uint8_t *)e->rec[cur].contents, mbs, (int16_t *)e->coefs.contents, (const uint32_t *)e->choice.contents, e->mbw, e->mbh, CHROMA_QP);
             out = &e->cavlc->frame(mbs, (const int16_t *)e->coefs.contents, e->idr, e->frame_num, e->idr_id, e->qp, e->cfg.deblock != 0); cpu += now_ms() - t;
             if (e->cfg.fixed_qp || double(out->size()) <= limit || e->qp == MAX_QP || tries == MAX_TRIES) break;
             e->qp = std::min(MAX_QP, e->qp + std::max(2, int(std::ceil(6 * std::log2(double(out->size()) / limit))))); // the GPU pass is cheap, so just do it again

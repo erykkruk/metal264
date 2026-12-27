@@ -6,6 +6,7 @@
 | `src/metal264.mm` | encoder object, GPU command encoding, rate control |
 | `src/kernels.metal` | all GPU code |
 | `src/cavlc.cpp` | parameter sets, slice header, macroblock syntax, CAVLC |
+| `src/intra.cpp` | keyframe reconstruction |
 | `src/deblock.cpp` | in-loop filter, NEON |
 | `src/shared.h` | structures used by both the CPU and the GPU |
 | `tests/run.sh`, `tests/api.mm` | conformance and API tests |
@@ -33,9 +34,13 @@ The shaders are embedded in the library as source. The first encoder in a proces
 
 ## Keyframes
 
-Intra prediction needs the reconstructed left and top neighbours, so the picture is built one anti-diagonal of macroblocks per dispatch. To keep that part small, `choose_intra4` first picks one of nine directions for every 4x4 block of the picture at once, looking at the source instead of the reconstruction. `encode_intra` then only decides between 4x4 and 16x16 and reconstructs. Before this split a 1080p keyframe took over 100 ms, now about 40.
+Intra prediction needs the finished left and top neighbours. On the GPU that meant one dispatch per anti-diagonal of macroblocks: 40 ms for a 1080p keyframe, and 100 ms with other encoders running. So the work is split. The GPU picks a quantizer for every macroblock and one of nine directions for every 4x4 block, all at once, looking at the source instead of the reconstruction. The CPU (`src/intra.cpp`) then reconstructs in order. A keyframe now takes about 12 ms, entropy coding included.
 
-Two directions of one block need the macroblock above and to the right, which its diagonal does not wait for. They are never chosen there.
+One 4x4 block has its upper right neighbour in the next macroblock. The two directions that read it are not used there.
+
+## Places that stand still
+
+A picture part that has not changed for a while will probably be copied for a while, so bits spent on it are shared by all those frames. Its quantizer goes down with the logarithm of the time it has stood still. x264 finds such places by looking ahead (macroblock tree); looking back needs no delay. In x264, on our clip, the look-ahead version was worth 2 dB and CABAC, 8x8 transforms and trellis together 0.3 dB, so this came first.
 
 Regular keyframes get their own bit budget: the frames between them each save a share, so quality does not drop after every keyframe.
 

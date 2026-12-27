@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 - 2026-12-27
+
+- Places that stand still get a lower quantizer (`still_strength`, `--still`).
+- Keyframes are reconstructed on the CPU: about 12 ms instead of 40 to 100 ms.
+- Regular keyframes may be larger. With one every second, the game clip gained 0.7 dB.
+- **Changed:** `m264_config` has a new field, so recompile your code.
+
 ## 0.3.0 - 2026-12-27
 
 - Intra 4x4 prediction with nine directions. With a keyframe every second, the game clip gained 2.2 dB.

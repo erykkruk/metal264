@@ -2,14 +2,16 @@ CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -fobjc-arc -mmacosx-version-min=13.0
 LIBS = -framework Metal -framework Foundation -framework CoreVideo -framework IOSurface
 build/metal264: tools/metal264.cpp build/libmetal264.a
 	$(CXX) $(CXXFLAGS) $< build/libmetal264.a $(LIBS) -o $@
-build/libmetal264.a: build/metal264.o build/cavlc.o build/deblock.o
+build/libmetal264.a: build/metal264.o build/cavlc.o build/deblock.o build/intra.o
 	ar rcs $@ $^
-build/metal264.o: src/metal264.mm src/cavlc.h src/deblock.h src/shared.h include/metal264.h build/kernels_source.h
+build/metal264.o: src/metal264.mm src/cavlc.h src/deblock.h src/intra.h src/shared.h include/metal264.h build/kernels_source.h
 	$(CXX) $(CXXFLAGS) -Ibuild -c $< -o $@
 build/cavlc.o: src/cavlc.cpp src/cavlc.h src/shared.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 build/deblock.o: src/deblock.cpp src/deblock.h src/shared.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+build/intra.o: src/intra.cpp src/intra.h src/shared.h
+	$(CXX) $(CXXFLAGS) -O3 -c $< -o $@
 # The kernels ship inside the library and compile at run time, so no .metallib has to be found.
 build/kernels_source.h: src/shared.h src/kernels.metal
 	mkdir -p build

@@ -26,13 +26,18 @@ M5 Max, 1080p, 8 seconds of an animated game scene at about 4.35 Mb/s, quality m
 
 | | metal264 | VideoToolbox (Baseline, real time) |
 |---|---|---|
-| PSNR luma | 44.4 dB | 43.3 dB |
-| SSIM luma | 0.9922 | 0.9933 |
+| PSNR luma | 44.5 dB | 43.3 dB |
+| SSIM luma | 0.9924 | 0.9933 |
 | GPU time per frame | 0.5 ms | none |
 | CPU time per frame | 0.7 ms | not measured |
 | Total, nothing else on the GPU | about 2,400 fps with 20 processes | 17 x 1080p30 |
 
-With a keyframe every second at 4 Mb/s (fragmented MP4), metal264 is still behind: 41.2 dB against 41.8 dB for VideoToolbox Baseline and 42.6 dB for its High profile. A 1080p keyframe also takes about 40 ms on an otherwise idle GPU.
+With a keyframe every second, as in fragmented MP4 (PSNR luma / SSIM):
+
+| | metal264 | VideoToolbox Baseline | VideoToolbox High |
+|---|---|---|---|
+| 1080p, 4 Mb/s | 41.9 dB / 0.9907 | 41.8 dB / 0.9924 | 42.6 dB / 0.9931 |
+| 720p, 2.5 Mb/s | 44.5 dB / 0.9936 | not measured | 44.1 dB / 0.9946 |
 
 This is one clip on one machine, with large still areas that suit the encoder. Camera footage will be slower and look worse. Results from other Macs are very welcome: [open a benchmark report](https://github.com/erykkruk/metal264/issues/new?template=benchmark.yml).
 
@@ -88,7 +93,7 @@ Unified memory lets each processor do what it is good at, without copying a pict
 1. **GPU:** copy macroblocks that would code to nothing, list the rest.
 2. **GPU:** build half-sample planes once per frame.
 3. **GPU:** motion search, transform and reconstruction for the listed macroblocks.
-4. **CPU:** CAVLC and the deblocking filter, which are sequential by design.
+4. **CPU:** keyframe reconstruction, CAVLC and the deblocking filter, which are sequential by design.
 
 [docs/architecture.md](docs/architecture.md) explains each step, the measurements behind it, and what did not work.
 
