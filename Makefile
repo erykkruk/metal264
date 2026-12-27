@@ -14,8 +14,15 @@ build/deblock.o: src/deblock.cpp src/deblock.h src/shared.h
 build/kernels_source.h: src/shared.h src/kernels.metal
 	mkdir -p build
 	(echo 'static const char KERNELS_SOURCE[] = R"METAL('; echo '#include <metal_stdlib>'; echo 'using namespace metal;'; grep -v '^#pragma' src/shared.h; echo ')METAL" R"METAL('; cat src/kernels.metal; echo ')METAL";') > $@
+build/quality: tools/quality.c
+	mkdir -p build
+	$(CC) -O3 $< -o $@
+build/vtbench: tools/vtbench.swift
+	mkdir -p build
+	swiftc -O -swift-version 5 $< -o $@
+tools: build/quality build/vtbench
 test: build/metal264
 	tests/run.sh
 clean:
 	rm -rf build
-.PHONY: test clean
+.PHONY: tools test clean

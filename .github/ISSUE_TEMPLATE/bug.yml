@@ -1,0 +1,8 @@
+name: Bug or bad picture
+description: Wrong output, a crash, or a clip that looks bad
+labels: [bug]
+body:
+  - { type: textarea, id: what, attributes: { label: What happened, description: What you expected and what you got }, validations: { required: true } }
+  - { type: input, id: command, attributes: { label: Command or API settings, placeholder: build/metal264 in.nv12 1920 1080 out.h264 --kbps 4500 }, validations: { required: true } }
+  - { type: input, id: machine, attributes: { label: Mac model and macOS version, placeholder: MacBook Pro M4 Pro, macOS 27.2 }, validations: { required: true } }
+  - { type: textarea, id: clip, attributes: { label: How to get the clip, description: "An ffmpeg command that generates it is best. Only share video you may share." } }

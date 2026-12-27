@@ -1,0 +1,8 @@
+name: Benchmark report
+description: Results from your Mac
+labels: [benchmark]
+body:
+  - { type: input, id: machine, attributes: { label: "Mac model, GPU cores and macOS version", placeholder: "Mac mini M4, 10 GPU cores, macOS 27.2" }, validations: { required: true } }
+  - { type: input, id: clip, attributes: { label: Clip, description: "Size, frame rate and what is in it" }, validations: { required: true } }
+  - { type: textarea, id: result, attributes: { label: Output of build/metal264, render: text }, validations: { required: true } }
+  - { type: textarea, id: vt, attributes: { label: Output of build/vtbench (optional), render: text } }
