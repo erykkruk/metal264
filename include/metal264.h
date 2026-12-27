@@ -1,0 +1,44 @@
+/* metal264: H.264 Constrained Baseline encoder on Metal compute. SPDX-License-Identifier: MIT */
+#ifndef METAL264_H
+#define METAL264_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct m264_encoder m264_encoder;
+
+typedef struct {
+    int width, height;     /* luma size, even, up to 4096x2304 */
+    int fps;               /* constant frame rate */
+    int bitrate_kbps;      /* target; ignored when fixed_qp > 0 */
+    int fixed_qp;          /* 0 = rate control, else 18..51 */
+    int deblock;           /* 1 = in-loop deblocking filter */
+    int keyframe_interval; /* 0 = only the first frame and on request */
+} m264_config;
+
+typedef struct {
+    const uint8_t *data;   /* Annex B access unit, valid until the next encode call */
+    size_t size;
+    int keyframe;
+    int qp;
+    double gpu_ms;         /* GPU execution time of this frame */
+    double cpu_ms;         /* entropy coding and deblocking time */
+} m264_packet;
+
+void m264_default_config(m264_config *config);
+/* NULL on failure; the reason goes to `error` when given. */
+m264_encoder *m264_create(const m264_config *config, char *error, size_t error_size);
+void m264_destroy(m264_encoder *encoder);
+/* NV12, BT.709 limited range. Returns 0 on success. */
+int m264_encode_nv12(m264_encoder *encoder, const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride,
+                     int force_keyframe, m264_packet *packet);
+void m264_set_bitrate(m264_encoder *encoder, int bitrate_kbps);
+/* Copies the reconstructed picture (what a decoder shows) as tight NV12. */
+void m264_copy_reconstruction(const m264_encoder *encoder, uint8_t *nv12);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
