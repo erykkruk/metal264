@@ -197,7 +197,7 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
         }
     }
     int2 mv = s.best, i = mv >> 2, f = mv & 3; Predictor r = predictor(planes, uv, st, int2(mx, my) * 16 + i, f); device short *coef = coefs + mb * COEF_PER_MB;
-    Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, 0, 0, uchar(p.qp), {0, 0, 0}};
+    Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, 0, 0, uchar(p.qp), {0, 0, 0}, {0, 0}};
     for (int q = 0; q < 4; q++) {
         thread short level[4][16]; int4 pred[4][4]; int cost = 0, qx = (q & 1) * 8, qy = (q >> 1) * 8;
         for (int b = 0; b < 4; b++) {
@@ -226,17 +226,79 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
     mbs[mb] = out;
 }
 
+// ---- Intra 4x4 (8.3.1.2). `e` holds the neighbours in one line: left bottom-up, corner, top left to right:
+// left[y] = e[3 - y], corner = e[4], top[x] = e[5 + x] for x 0..7. ----
+inline int three(int a, int b, int c) { return (a + 2 * b + c + 2) >> 2; }
+int predict_4x4(int mode, thread const int *e, bool left, bool top, int x, int y) {
+    thread const int *t = e + 5;
+    switch (mode) {
+        case 0: return t[x];
+        case 1: return e[3 - y];
+        case 2: { int a = t[0] + t[1] + t[2] + t[3], b = e[0] + e[1] + e[2] + e[3]; return top && left ? (a + b + 4) >> 3 : top ? (a + 2) >> 2 : left ? (b + 2) >> 2 : 128; }
+        case 3: return x + y == 6 ? (t[6] + 3 * t[7] + 2) >> 2 : three(t[x + y], t[x + y + 1], t[x + y + 2]);
+        case 4: return three(e[3 + x - y], e[4 + x - y], e[5 + x - y]);
+        case 5: { int z = 2 * x - y, i = x - (y >> 1); return z >= 0 ? (z & 1 ? three(e[3 + i], e[4 + i], e[5 + i]) : (e[4 + i] + e[5 + i] + 1) >> 1) : z == -1 ? three(e[3], e[4], e[5]) : three(e[4 - y], e[5 - y], e[6 - y]); }
+        case 6: { int z = 2 * y - x, i = y - (x >> 1); return z >= 0 ? (z & 1 ? three(e[5 - i], e[4 - i], e[3 - i]) : (e[4 - i] + e[3 - i] + 1) >> 1) : z == -1 ? three(e[3], e[4], e[5]) : three(e[4 + x], e[3 + x], e[2 + x]); }
+        case 7: { int i = x + (y >> 1); return y & 1 ? three(t[i], t[i + 1], t[i + 2]) : (t[i] + t[i + 1] + 1) >> 1; }
+        default: { int z = x + 2 * y, i = y + (x >> 1); return z > 5 ? e[0] : z == 5 ? (e[1] + 3 * e[0] + 2) >> 2 : z & 1 ? three(e[3 - i], e[2 - i], e[1 - i]) : (e[3 - i] + e[2 - i] + 1) >> 1; }
+    }
+}
+// Mode choice for every 4x4 block at once. It looks at the source picture instead of the reconstruction, which
+// is not there yet; that is what lets the whole picture run in parallel. Result: cost << 4 | mode.
+kernel void choose_intra4(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(1)]], device uint *choice [[buffer(11)]], uint2 id [[thread_position_in_grid]]) {
+    int st = p.width, bx = int(id.x), by = int(id.y), x0 = bx * 4, y0 = by * 4; bool l = bx > 0, t = by > 0; Pixels s = src + y0 * st + x0; int e[13];
+    int in = (by & 3) * 4 + (bx & 3); bool outside = in == 3; const uint NO_RIGHT = 1u << 3 | 1u << 5 | 1u << 7 | 1u << 11 | 1u << 13 | 1u << 15; // raster blocks whose upper right is coded later
+    bool has_right = t && !((NO_RIGHT >> in) & 1) && x0 + 7 < st;
+    for (int i = 0; i < 4; i++) { e[3 - i] = l ? int(s[i * st - 1]) : 128; e[5 + i] = t ? int(s[i - st]) : 128; }
+    e[4] = l && t ? int(s[-st - 1]) : 128; for (int i = 4; i < 8; i++) e[5 + i] = has_right ? int(s[i - st]) : e[8];
+    int4 px[4]; for (int y = 0; y < 4; y++) px[y] = load4(s + y * st);
+    int best = INT_MAX, mode = 2;
+    for (int m = 0; m < 9; m++) {
+        if (!(m == 2 || (m == 0 ? t : m == 1 || m == 8 ? l : m == 3 || m == 7 ? t && !outside : l && t))) continue;
+        int4 r[4]; for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) r[y][x] = px[y][x] - predict_4x4(m, e, l, t, x, y);
+        for (int pass = 0; pass < 2; pass++) { int4 q0 = r[0] + r[1], q1 = r[0] - r[1], q2 = r[2] + r[3], q3 = r[2] - r[3]; r[0] = q0 + q2; r[1] = q0 - q2; r[2] = q1 - q3; r[3] = q1 + q3; transpose4(r); }
+        int c = (sum4(abs(r[0])) + sum4(abs(r[1])) + sum4(abs(r[2])) + sum4(abs(r[3]))) / 2 + (m == 2 ? 0 : 1); if (c < best) { best = c; mode = m; }
+    }
+    choice[by * (st / 4) + bx] = uint(best) << 4 | uint(mode);
+}
+constant uchar LUMA_ORDER[16] = {0,1,4,5,2,3,6,7,8,9,12,13,10,11,14,15};
+inline int mode_at(uint2 modes, int block) { return int((modes[block >> 3] >> ((block & 7) * 4)) & 15); }
+
 // ---- Intra frame, one anti-diagonal of macroblocks per dispatch. ----
 kernel void encode_intra(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], device uchar *rec [[buffer(3)]], device Macroblock *mbs [[buffer(4)]],
-                         device short *coefs [[buffer(7)]], uint tid [[thread_position_in_grid]]) {
+                         device short *coefs [[buffer(7)]], device const uint *choice [[buffer(11)]], uint tid [[thread_position_in_grid]]) {
     int mx = max(0, frame.diagonal - frame.mbh + 1) + int(tid), my = frame.diagonal - mx, mb = my * frame.mbw + mx, st = frame.width, ls = my * 16 * st + mx * 16;
     FrameParams p = with_qp(frame, adaptive_qp(frame, src + ls)); int cs = st * p.height + my * 8 * st + mx * 16; bool left = mx > 0, top = my > 0;
-    device short *coef = coefs + mb * COEF_PER_MB; Macroblock out = {0, 0, MB_INTRA16, 2, 0, 0, 0, uchar(p.qp), {0, 0, 0}};
+    device short *coef = coefs + mb * COEF_PER_MB; Macroblock out = {0, 0, MB_INTRA16, 2, 0, 0, 0, uchar(p.qp), {0, 0, 0}, {0x22222222u, 0x22222222u}};
     int dc = 0; if (top) for (int i = 0; i < 16; i++) dc += rec[ls - st + i]; if (left) for (int i = 0; i < 16; i++) dc += rec[ls + i * st - 1];
     dc = top && left ? (dc + 16) >> 5 : top || left ? (dc + 8) >> 4 : 128;
     int3 sad = 0;
     for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) { int v = src[ls + y * st + x]; sad += int3(top ? abs(v - rec[ls - st + x]) : 256, left ? abs(v - rec[ls + y * st - 1]) : 256, abs(v - dc)); }
     out.mode = uchar(sad.x <= sad.y && sad.x <= sad.z ? 0 : sad.y <= sad.z ? 1 : 2);
+    int cost16 = min3(sad.x, sad.y, sad.z), cost4 = p.lambda * 80; uint2 modes = 0; // 80: what sixteen modes cost in bits, roughly
+    for (int b = 0; b < 16; b++) { uint c = choice[(my * 4 + (b >> 2)) * (st / 4) + mx * 4 + (b & 3)]; cost4 += int(c >> 4); modes[b >> 3] |= (c & 15) << ((b & 7) * 4); }
+    bool small = cost4 < cost16; thread uchar local[16][16]; thread short small_level[16][16]; uint small_nonzero = 0; int small_cost[4] = {0, 0, 0, 0};
+    // Blocks depend on each other, so they are reconstructed in coding order, in a local copy.
+    for (int n = 0; n < 16 && small; n++) {
+        int b = LUMA_ORDER[n], bx = (b & 3) * 4, by = (b >> 2) * 4, mode = mode_at(modes, b); bool l = bx > 0 || left, t = by > 0 || top; int e[13];
+        auto at = [&](int x, int y) -> int { return x >= 0 && y >= 0 && x < 16 ? int(local[y][x]) : int(rec[ls + y * st + x]); };
+        for (int i = 0; i < 4; i++) { e[3 - i] = l ? at(bx - 1, by + i) : 128; e[5 + i] = t ? at(bx + i, by - 1) : 128; }
+        e[4] = l && t ? at(bx - 1, by - 1) : 128;
+        bool has_right = t && !(n == 3 || n == 5 || n == 7 || n == 11 || n == 13 || n == 15); // n == 5: modes 3 and 7 are never chosen there
+        for (int i = 4; i < 8; i++) e[5 + i] = has_right ? at(bx + i, by - 1) : e[8];
+        int4 m[4], pr[4];
+        for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { pr[y][x] = predict_4x4(mode, e, l, t, x, y); m[y][x] = int(src[ls + (by + y) * st + bx + x]) - pr[y][x]; }
+        forward4x4(m); int c = quantize_block(m, small_level[b], p.qp, 0, 3); small_cost[n >> 2] += c;
+        for (int y = 0; y < 4; y++) m[y] = 0;
+        if (c) { small_nonzero |= 1u << b; dequantize_block(small_level[b], m, p.qp, 0); inverse4x4(m); }
+        for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) local[by + y][bx + x] = uchar(clamp(pr[y][x] + m[y][x], 0, 255));
+    }
+    if (small) {
+        out.type = MB_INTRA4; out.mode = 0; out.modes[0] = modes.x; out.modes[1] = modes.y; out.nonzero = small_nonzero;
+        for (int q = 0; q < 4; q++) if (small_cost[q]) out.cbp |= 1 << q;
+        for (int b = 0; b < 16; b++) for (int i = 0; i < 16; i++) coef[b * 16 + i] = small_level[b][i];
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) rec[ls + y * st + x] = local[y][x];
+    } else {
     thread uchar pred[256];
     for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) pred[y * 16 + x] = out.mode == 0 ? rec[ls - st + x] : out.mode == 1 ? rec[ls + y * st - 1] : uchar(dc);
     thread short level[16][16]; int4 d[4]; int ac_cost = 0;
@@ -257,6 +319,7 @@ kernel void encode_intra(constant FrameParams &frame [[buffer(0)]], Pixels src [
         if (any) out.nonzero |= 1u << b;
         int v = q[b >> 2][b & 3] * scale; m[0][0] = qd >= 6 ? v << (qd - 6) : (v + (1 << (5 - qd))) >> (6 - qd); inverse4x4(m);
         for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) rec[ls + (by + y) * st + bx + x] = uchar(clamp(m[y][x] + int(pred[(by + y) * 16 + bx + x]), 0, 255));
+    }
     }
     thread uchar cp[128]; int3 csad = 0; int cdc[2][4];
     for (int pl = 0; pl < 2; pl++) for (int b = 0; b < 4; b++) {

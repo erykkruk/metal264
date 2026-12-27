@@ -12,39 +12,53 @@
 #include <memory>
 #include <string>
 namespace {
-const int MIN_QP = 18, MAX_QP = 51, FIRST_QP = 28, IDR_PER_P_BITS = 8, MAX_QP_STEP = 4, MAX_TRIES = 4;
-const double MAX_FRAME_BUDGETS = 6, MAX_KEYFRAME_BUDGETS = 10; // a larger frame than this many average ones stalls a viewer on a constant-rate link
+const int MIN_QP = 18, MAX_QP = 51, FIRST_QP = 28, KEYFRAME_QP_BONUS = 4, MAX_QP_STEP = 4, REGULAR_KEYFRAMES_S = 4, MAX_TRIES = 4;
+const double MAX_FRAME_BUDGETS = 6, MAX_KEYFRAME_BUDGETS = 10, MAX_REGULAR_KEYFRAME_BUDGETS = 15, KEYFRAME_MARGIN = 0.9; // a larger frame than this many average ones stalls a viewer on a constant-rate link
 const float DEFAULT_AQ = 0.3f;
 const int CHROMA_QP[52] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39};
 double qstep(double qp) { return std::pow(2.0, (qp - 4) / 6); }
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// Keeps the average near the target and pays an overshoot back over about half a second.
+// Keeps the average near the target and pays an overshoot back over about a second. Keyframes have their own
+// history: they follow the quality of the frames around them, and when they come regularly every frame saves for them.
 struct RateControl {
-    double per_frame = 0, debt = 0, complexity = 0, fps = 30; int last = FIRST_QP;
+    double per_frame = 0, debt = 0, p_bits_x_step = 0, key_bits_x_step = 0, key_extra = 0, fps = 30; int last = FIRST_QP, since_key = 0; bool first = true;
+    // A stream with a keyframe every second or so is made for players that buffer, so those may be larger.
+    double keyframe_limit() const { return per_frame * (!first && since_key <= REGULAR_KEYFRAMES_S * fps ? MAX_REGULAR_KEYFRAME_BUDGETS : MAX_KEYFRAME_BUDGETS); }
     int pick(bool idr) {
-        if (!complexity) return last;
-        double want = std::max(per_frame * 0.25, per_frame - debt / (fps * 0.5)) * (idr ? IDR_PER_P_BITS : 1);
-        int qp = int(std::lround(4 + 6 * std::log2(std::max(0.7, complexity * (idr ? IDR_PER_P_BITS : 1) / want))));
-        return std::clamp(std::clamp(qp, last - MAX_QP_STEP, last + MAX_QP_STEP), MIN_QP, MAX_QP);
+        if (idr) {
+            if (first) return last;
+            double limit = keyframe_limit() * KEYFRAME_MARGIN; int fits = int(std::ceil(4 + 6 * std::log2(std::max(0.7, key_bits_x_step / limit))));
+            return std::clamp(std::max(last - KEYFRAME_QP_BONUS, fits), MIN_QP, MAX_QP);
+        }
+        if (!p_bits_x_step) return last;
+        double want = std::max(per_frame * 0.15, per_frame - key_extra - debt / fps);
+        return std::clamp(std::clamp(int(std::lround(4 + 6 * std::log2(std::max(0.7, p_bits_x_step / want)))), last - MAX_QP_STEP, last + MAX_QP_STEP), MIN_QP, MAX_QP);
     }
     void done(bool idr, int qp, double bits) {
-        debt = std::max(-per_frame * fps * 0.25, debt + bits - per_frame);
-        double c = bits * qstep(qp); if (idr) c /= IDR_PER_P_BITS;
-        complexity = complexity ? complexity * 0.7 + c * 0.3 : c; last = qp;
+        double c = bits * qstep(qp);
+        if (idr) {
+            // What a keyframe takes beyond an ordinary frame, spread over the distance between the last two.
+            key_extra = !first && since_key <= REGULAR_KEYFRAMES_S * fps ? std::max(0.0, bits - per_frame) / std::max(1, since_key) : 0;
+            debt += key_extra ? 0 : bits - per_frame; key_bits_x_step = c; since_key = 0; first = false;
+        } else {
+            debt += bits - (per_frame - key_extra); p_bits_x_step = p_bits_x_step ? p_bits_x_step * 0.7 + c * 0.3 : c; last = qp;
+            if (since_key > REGULAR_KEYFRAMES_S * fps) key_extra = 0;
+        }
+        since_key++; debt = std::max(-per_frame * fps * 0.25, debt);
     }
 };
 
 // The device and compiled kernels, shared by every encoder in the process.
 struct Context {
-    id<MTLDevice> dev = nil; id<MTLComputePipelineState> classify, args, interpolate, inter, intra, stage_nv12, stage_bgra; std::string error;
+    id<MTLDevice> dev = nil; id<MTLComputePipelineState> classify, args, interpolate, inter, choose_intra4, intra, stage_nv12, stage_bgra; std::string error;
     Context() {
         dev = MTLCreateSystemDefaultDevice(); if (!dev) { error = "no Metal device"; return; }
         NSError *err = nil; id<MTLLibrary> lib = [dev newLibraryWithSource:@(KERNELS_SOURCE) options:[MTLCompileOptions new] error:&err]; if (!lib) { error = err.localizedDescription.UTF8String; return; }
         auto pipe = [&](NSString *name) {
             NSError *e = nil; id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
             if (!p) error = e.localizedDescription.UTF8String; return p; };
-        classify = pipe(@"classify"); args = pipe(@"indirect_args"); interpolate = pipe(@"interpolate"); inter = pipe(@"encode_inter"); intra = pipe(@"encode_intra");
+        classify = pipe(@"classify"); args = pipe(@"indirect_args"); interpolate = pipe(@"interpolate"); inter = pipe(@"encode_inter"); choose_intra4 = pipe(@"choose_intra4"); intra = pipe(@"encode_intra");
         stage_nv12 = pipe(@"stage_nv12"); stage_bgra = pipe(@"stage_bgra");
     }
 };
@@ -52,7 +66,7 @@ const Context &context() { static const Context c; return c; }
 }
 struct m264_encoder {
     m264_config cfg; int mbw, mbh, w, h, cur = 0, frame_num = 0, idr_id = 0; int64_t frames = 0;
-    id<MTLCommandQueue> queue; id<MTLBuffer> src, rec[2], mbs[2], coefs, count, list, indirect, planes; std::unique_ptr<Cavlc> cavlc; RateControl rc;
+    id<MTLCommandQueue> queue; id<MTLBuffer> src, rec[2], mbs[2], coefs, count, list, indirect, planes, choice; std::unique_ptr<Cavlc> cavlc; RateControl rc;
     id<MTLCommandBuffer> pending = nil; bool idr = false; int qp = 0;
 };
 void m264_default_config(m264_config *c) { *c = {1920, 1080, 30, 4500, 0, 1, DEFAULT_AQ, 0}; }
@@ -67,7 +81,7 @@ m264_encoder *m264_create(const m264_config *cfg, char *error, size_t error_size
         size_t luma = size_t(e->w) * size_t(e->h), pic = luma * 3 / 2, n = size_t(e->mbw * e->mbh); bool ok = true; e->queue = [g.dev newCommandQueue];
         auto buf = [&](size_t size, MTLResourceOptions mode) { id<MTLBuffer> b = [g.dev newBufferWithLength:size options:mode]; ok = ok && b; return b; };
         e->src = buf(pic, MTLResourceStorageModeShared); e->coefs = buf(n * COEF_PER_MB * 2, MTLResourceStorageModeShared); e->count = buf(4, MTLResourceStorageModeShared);
-        e->list = buf(n * 4, MTLResourceStorageModePrivate); e->indirect = buf(24, MTLResourceStorageModePrivate); e->planes = buf(luma * 4, MTLResourceStorageModePrivate);
+        e->list = buf(n * 4, MTLResourceStorageModePrivate); e->indirect = buf(24, MTLResourceStorageModePrivate); e->planes = buf(luma * 4, MTLResourceStorageModePrivate); e->choice = buf(n * 64, MTLResourceStorageModePrivate);
         for (int i = 0; i < 2; i++) { e->rec[i] = buf(pic, MTLResourceStorageModeShared); e->mbs[i] = buf(n * sizeof(Macroblock), MTLResourceStorageModeShared); }
         if (!ok || !e->queue) return fail("out of memory");
         e->cavlc = std::make_unique<Cavlc>(Cavlc::Stream{cfg->width, cfg->height, cfg->fps, e->mbw, e->mbh}); m264_set_bitrate(e.get(), cfg->bitrate_kbps); return e.release();
@@ -90,10 +104,11 @@ static FrameParams frame_params(const m264_encoder *e) { return {e->w, e->h, e->
 // One serial encoder: every dispatch sees the results of the one before.
 static void encode_picture(m264_encoder *e, id<MTLComputeCommandEncoder> c) {
     const Context &g = context(); int ref = e->cur, cur = e->cur ^ 1; FrameParams p = frame_params(e); *(uint32_t *)e->count.contents = 0;
-    id<MTLBuffer> bind[] = {e->src, e->rec[ref], e->rec[cur], e->mbs[cur], e->count, e->list, e->coefs, e->mbs[ref], e->planes, e->indirect};
-    for (int i = 0; i < 10; i++) [c setBuffer:bind[i] offset:0 atIndex:NSUInteger(i + 1)];
+    id<MTLBuffer> bind[] = {e->src, e->rec[ref], e->rec[cur], e->mbs[cur], e->count, e->list, e->coefs, e->mbs[ref], e->planes, e->indirect, e->choice};
+    for (int i = 0; i < 11; i++) [c setBuffer:bind[i] offset:0 atIndex:NSUInteger(i + 1)];
     [c setBytes:&p length:sizeof p atIndex:0]; MTLSize group = MTLSizeMake(32, 1, 1), one = MTLSizeMake(1, 1, 1);
     if (e->idr) {
+        [c setComputePipelineState:g.choose_intra4]; [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw * 4), NSUInteger(e->mbh * 4), 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         [c setComputePipelineState:g.intra];
         for (p.diagonal = 0; p.diagonal < e->mbw + e->mbh - 1; p.diagonal++) {
             int first = std::max(0, p.diagonal - e->mbh + 1), last = std::min(e->mbw - 1, p.diagonal);
@@ -138,7 +153,7 @@ int m264_receive(m264_encoder *e, m264_packet *pkt) {
     @autoreleasepool {
         if (e->idr) { e->frame_num = 0; e->idr_id ^= 1; }
         int cur = e->cur ^ 1; Macroblock *mbs = (Macroblock *)e->mbs[cur].contents; const std::vector<uint8_t> *out = nullptr;
-        double gpu = 0, cpu = 0, limit = e->rc.per_frame * (e->idr ? MAX_KEYFRAME_BUDGETS : MAX_FRAME_BUDGETS) / 8;
+        double gpu = 0, cpu = 0, limit = (e->idr ? e->rc.keyframe_limit() : e->rc.per_frame * MAX_FRAME_BUDGETS) / 8;
         for (int tries = 1;; tries++) {
             id<MTLCommandBuffer> cb = e->pending; [cb waitUntilCompleted]; e->pending = nil;
             if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"metal264: %@", cb.error); return -1; }

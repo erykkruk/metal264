@@ -26,6 +26,8 @@ const uint8_t RUN_LEN[7][15] = {{1,1},{1,2,2},{2,2,2,2},{2,2,2,3,3},{2,2,3,3,3,3
 const uint8_t RUN_CODE[7][15] = {{1,0},{1,1,0},{3,2,1,0},{3,2,1,1,0},{3,2,3,2,1,0},{3,0,1,3,2,5,4},{7,6,5,4,3,2,1,1,1,1,1,1,1,1,1}};
 // Table 9-4, inter column: coded_block_pattern -> codeNum.
 const uint8_t CBP_INTER[48] = {0,2,3,7,4,8,17,13,5,18,9,14,10,15,16,11,1,32,33,36,34,37,44,40,35,45,38,41,39,42,43,19,6,24,25,20,26,21,46,28,27,47,22,29,23,30,31,12};
+// Table 9-4, Intra_4x4 column.
+const uint8_t CBP_INTRA[48] = {3,29,30,17,31,18,37,8,32,38,19,9,20,10,11,2,16,33,34,21,35,22,39,4,36,40,23,5,24,6,7,1,41,42,43,25,44,26,46,12,45,47,27,13,28,14,15,0};
 const uint8_t LUMA_ORDER[16] = {0,1,4,5,2,3,6,7,8,9,12,13,10,11,14,15};
 const int PPS_QP = 26, FRAME_NUM_BITS = 8;
 int median(int a, int b, int c) { return std::max(std::min(a, b), std::min(std::max(a, b), c)); }
@@ -99,16 +101,23 @@ const std::vector<uint8_t> &Cavlc::frame(Macroblock *mbs, const int16_t *coefs, 
             bool still = !left || !top || !(a[0] | a[1]) || !(b[0] | b[1]);
             if (!m.cbp && m.mvx == (still ? 0 : px) && m.mvy == (still ? 0 : py)) { skip++; continue; }
             w.ue(uint32_t(skip)); skip = 0; w.ue(0); w.se(m.mvx - px); w.se(m.mvy - py); w.ue(CBP_INTER[m.cbp]); if (!m.cbp) continue;
+        } else if (m.type == MB_INTRA4) {
+            w.ue(0); auto mode_of = [](const Macroblock &o, int b) { return int(o.modes[b >> 3] >> ((b & 7) * 4)) & 15; };
+            for (int i = 0; i < 16; i++) {
+                int b = LUMA_ORDER[i], bx = b & 3, by = b >> 2, na = bx ? mode_of(m, b - 1) : left ? mode_of(mbs[mb - 1], b + 3) : -1, nb = by ? mode_of(m, b - 4) : top ? mode_of(mbs[mb - bw], b + 12) : -1;
+                int likely = na < 0 || nb < 0 ? 2 : std::min(na, nb), mode = mode_of(m, b); w.put(mode == likely, 1); if (mode != likely) w.put(uint32_t(mode < likely ? mode : mode - 1), 3);
+            }
+            w.ue(m.chroma_mode); w.ue(CBP_INTRA[m.cbp]); if (!m.cbp) { m.qp = uint8_t(last_qp); continue; }
         } else { w.ue(uint32_t(1 + m.mode + 4 * (m.cbp >> 4) + ((m.cbp & 15) ? 12 : 0))); w.ue(m.chroma_mode); }
         w.se(wanted_qp - last_qp); last_qp = wanted_qp; const int16_t *co = coefs + size_t(mb) * COEF_PER_MB;
         auto context = [&](const uint8_t *n, int here, int width, bool l, bool t, int x, int y, int per, int rows) {
             int na = x ? n[here - 1] : l ? n[here - per + width - 1] : -1, nb = y ? n[here - width] : t ? n[here - per * bw + width * (rows - 1)] : -1;
             return na >= 0 && nb >= 0 ? (na + nb + 1) >> 1 : na >= 0 ? na : nb >= 0 ? nb : 0; };
-        if (idr) block(co + COEF_LUMA_DC, 16, context(ln, 0, 4, left, top, 0, 0, 16, 4), nullptr);
+        bool dc = m.type == MB_INTRA16; if (dc) block(co + COEF_LUMA_DC, 16, context(ln, 0, 4, left, top, 0, 0, 16, 4), nullptr);
         for (int i = 0; i < 16; i++) {
             if (!((m.cbp >> (i >> 2)) & 1)) continue;
             int r = LUMA_ORDER[i], n = 0, nc = context(ln, r, 4, left, top, r & 3, r >> 2, 16, 4);
-            if (idr) block(co + r * 16 + 1, 15, nc, &n); else block(co + r * 16, 16, nc, &n);
+            if (dc) block(co + r * 16 + 1, 15, nc, &n); else block(co + r * 16, 16, nc, &n);
             ln[r] = uint8_t(n);
         }
         if (m.cbp >> 4) for (int pl = 0; pl < 2; pl++) block(co + COEF_CHROMA_DC + pl * 4, 4, -1, nullptr);

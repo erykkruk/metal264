@@ -26,11 +26,13 @@ M5 Max, 1080p, 8 seconds of an animated game scene at about 4.35 Mb/s, quality m
 
 | | metal264 | VideoToolbox (Baseline, real time) |
 |---|---|---|
-| PSNR luma | 44.0 dB | 43.3 dB |
-| SSIM luma | 0.9915 | 0.9933 |
+| PSNR luma | 44.4 dB | 43.3 dB |
+| SSIM luma | 0.9922 | 0.9933 |
 | GPU time per frame | 0.5 ms | none |
 | CPU time per frame | 0.7 ms | not measured |
 | Total, nothing else on the GPU | about 2,400 fps with 20 processes | 17 x 1080p30 |
+
+With a keyframe every second at 4 Mb/s (fragmented MP4), metal264 is still behind: 41.2 dB against 41.8 dB for VideoToolbox Baseline and 42.6 dB for its High profile. A 1080p keyframe also takes about 40 ms on an otherwise idle GPU.
 
 This is one clip on one machine, with large still areas that suit the encoder. Camera footage will be slower and look worse. Results from other Macs are very welcome: [open a benchmark report](https://github.com/erykkruk/metal264/issues/new?template=benchmark.yml).
 
@@ -96,7 +98,7 @@ Unified memory lets each processor do what it is good at, without copying a pict
 |---|---|
 | Profile | Constrained Baseline: plays in browsers, on phones and TVs, and over WebRTC |
 | Frames | I and P, one reference, no reordering, keyframe on request |
-| Prediction | 16x16 inter with quarter-sample motion, 16x16 intra in keyframes |
+| Prediction | 16x16 inter with quarter-sample motion, 16x16 and 4x4 intra in keyframes |
 | Input | NV12 in memory, or an IOSurface in 32BGRA or 420v; BT.709 limited range out; even sizes up to 4096x2304 |
 | Rate control | constant bitrate or constant QP, adaptive quantization, a limit on frame size |
 
@@ -110,7 +112,7 @@ Not supported: B frames, CABAC, High profile, 10-bit, HEVC, AV1, Intel Macs.
 
 **Does it run on iPhone or iPad?** Not tried. Nothing in the shaders is specific to macOS.
 
-**Is there a GStreamer or FFmpeg plugin?** Not yet, see the roadmap.
+**Is there a GStreamer or FFmpeg plugin?** GStreamer: `make gstreamer` builds the `metal264enc` element (NV12 in; `bitrate` can change while playing; requested keyframes work). Point `GST_PLUGIN_PATH` at `build/`. FFmpeg: not yet.
 
 ## Roadmap and contributing
 

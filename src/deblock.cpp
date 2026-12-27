@@ -87,10 +87,10 @@ void chroma_horizontal(uint8_t *q, int st, const Edge &e, bool strong) {
 void deblock_picture(uint8_t *pic, const Macroblock *mbs, int mbw, int mbh, const int *chroma_qp) {
     const int st = mbw * 16;
     for (int my = 0; my < mbh; my++) for (int mx = 0; mx < mbw; mx++) {
-        const Macroblock &m = mbs[my * mbw + mx]; uint8_t *l = pic + my * 16 * st + mx * 16, *c = pic + st * mbh * 16 + my * 8 * st + mx * 16; bool intra = m.type == MB_INTRA16;
+        const Macroblock &m = mbs[my * mbw + mx]; uint8_t *l = pic + my * 16 * st + mx * 16, *c = pic + st * mbh * 16 + my * 8 * st + mx * 16; bool intra = m.type != MB_INTER;
         for (int dir = 0; dir < 2; dir++) {
             bool has = dir ? my > 0 : mx > 0; const Macroblock &nb = has ? *(&m - (dir ? mbw : 1)) : m;
-            bool moved = std::abs(m.mvx - nb.mvx) >= 4 || std::abs(m.mvy - nb.mvy) >= 4, any_intra = intra || nb.type == MB_INTRA16;
+            bool moved = std::abs(m.mvx - nb.mvx) >= 4 || std::abs(m.mvy - nb.mvy) >= 4, any_intra = intra || nb.type != MB_INTER;
             for (int e = has ? 0 : 1; e < 4; e++) {
                 if (e ? !intra && !m.nonzero : !any_intra && !moved && !m.nonzero && !nb.nonzero) { if (e) break; continue; }
                 uint8_t bs[4]; int sum = 0;

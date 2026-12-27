@@ -33,7 +33,11 @@ The shaders are embedded in the library as source. The first encoder in a proces
 
 ## Keyframes
 
-Intra prediction needs the left and top neighbours, so `encode_intra` runs one anti-diagonal per dispatch. That is slower than a P frame, but keyframes are rare.
+Intra prediction needs the reconstructed left and top neighbours, so the picture is built one anti-diagonal of macroblocks per dispatch. To keep that part small, `choose_intra4` first picks one of nine directions for every 4x4 block of the picture at once, looking at the source instead of the reconstruction. `encode_intra` then only decides between 4x4 and 16x16 and reconstructs. Before this split a 1080p keyframe took over 100 ms, now about 40.
+
+Two directions of one block need the macroblock above and to the right, which its diagonal does not wait for. They are never chosen there.
+
+Regular keyframes get their own bit budget: the frames between them each save a share, so quality does not drop after every keyframe.
 
 ## Why the deblocking filter is on the CPU
 

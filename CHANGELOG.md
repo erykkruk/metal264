@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 - 2026-12-27
+
+- Intra 4x4 prediction with nine directions. With a keyframe every second, the game clip gained 2.2 dB.
+- Rate control plans for regular keyframes.
+- `metal264enc`, a GStreamer element (`make gstreamer`).
+
 ## 0.2.0 - 2026-12-27
 
 - `m264_encode_pixel_buffer`: IOSurface input in 32BGRA or 420v, read and converted on the GPU.
