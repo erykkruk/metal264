@@ -2,7 +2,7 @@
 
 ## Checks
 
-- [ ] `make test` passes
+- [ ] `make test` and `make validate` pass
 - [ ] New bitstream syntax has a test
 - [ ] No code copied from a GPL project
 

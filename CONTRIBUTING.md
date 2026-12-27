@@ -16,6 +16,8 @@ Read [docs/architecture.md](docs/architecture.md) first. It is short and says wh
 
 **The picture a decoder shows must equal the picture the encoder reconstructed, byte for byte.** If they differ, the error grows with every frame. `make test` checks this with ffmpeg on 13 difficult sources. A change that breaks it cannot be merged, however fast it is.
 
+If you touch `src/kernels.metal`, also run `make validate`. It repeats the tests under Metal's API and shader validation, which reports reads and writes outside a buffer that otherwise go unnoticed.
+
 ## Measuring a change
 
 ```bash

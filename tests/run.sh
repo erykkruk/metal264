@@ -1,11 +1,17 @@
 #!/bin/bash
 # Every case: ffmpeg must decode without a warning and show exactly the picture the encoder reconstructed.
+# VALIDATE=1 also runs the shaders under Metal's validation layers and fails on anything they report.
 set -u; cd "$(dirname "$0")/.."; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; fail=0
+validation=(); [ "${VALIDATE:-0}" = 1 ] && validation=(env MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1)
 check() { # name width height source options...
     local n=$1 w=$2 h=$3 src=$4; shift 4
     ffmpeg -v error -f lavfi -i "$src" -frames:v 24 -pix_fmt nv12 -f rawvideo "$T/$n.in" &&
-    build/metal264 "$T/$n.in" "$w" "$h" "$T/$n.h264" "$@" --recon "$T/$n.rec" > "$T/$n.log" &&
-    ffmpeg -v warning -probesize 100M -i "$T/$n.h264" -fps_mode passthrough -pix_fmt nv12 -f rawvideo "$T/$n.dec" 2> "$T/$n.err" || { echo "FAIL $n (did not run)"; cat "$T/$n.err" 2>/dev/null | head -3; return 1; }
+    ${validation[@]+"${validation[@]}"} build/metal264 "$T/$n.in" "$w" "$h" "$T/$n.h264" "$@" --recon "$T/$n.rec" > "$T/$n.log" 2> "$T/$n.gpu" &&
+    ffmpeg -v warning -probesize 100M -i "$T/$n.h264" -fps_mode passthrough -pix_fmt nv12 -f rawvideo "$T/$n.dec" 2> "$T/$n.err" || { echo "FAIL $n (did not run)"; cat "$T/$n.gpu" "$T/$n.err" 2>/dev/null | head -5; return 1; }
+    if [ ${#validation[@]} -gt 0 ]; then
+        grep -q "GPU Validation Enabled" "$T/$n.gpu" || { echo "FAIL $n (validation did not start)"; return 1; }
+        grep -v "Validation Enabled" "$T/$n.gpu" > "$T/$n.bad" && { echo "FAIL $n (Metal validation)"; head -5 "$T/$n.bad"; return 1; }
+    fi
     [ -s "$T/$n.err" ] && { echo "FAIL $n (decoder warning)"; head -3 "$T/$n.err"; return 1; }
     cmp -s "$T/$n.rec" "$T/$n.dec" || { echo "FAIL $n (picture differs)"; cmp "$T/$n.rec" "$T/$n.dec"; return 1; }
     echo "ok   $n: $(tail -1 "$T/$n.log")"

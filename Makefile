@@ -23,6 +23,8 @@ build/vtbench: tools/vtbench.swift
 tools: build/quality build/vtbench
 test: build/metal264
 	tests/run.sh
+validate: build/metal264
+	VALIDATE=1 tests/run.sh
 clean:
 	rm -rf build
-.PHONY: tools test clean
+.PHONY: tools test validate clean
