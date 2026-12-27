@@ -5,7 +5,10 @@ on:
 permissions: { contents: read }
 jobs:
   test:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-26] }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -13,3 +16,4 @@ jobs:
       - run: make && make tools
       - run: make test
       - run: make validate
+        if: matrix.os == 'macos-26'
