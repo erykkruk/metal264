@@ -5,7 +5,7 @@
 
 metal264 is an open source, real-time **H.264 / AVC video encoder written in Metal compute shaders** for Apple silicon Macs. It does not use VideoToolbox or the media engine, so it keeps working after the hardware encoder is full: cloud gaming, pixel streaming, WebRTC servers, multi-camera recording, Mac render farms.
 
-**Status: early prototype.** Every test stream decodes in ffmpeg to exactly the picture the encoder reconstructed, and the shaders pass Metal's memory validation. It has not run in production, and the API may change.
+**Status: early prototype.** Every test stream decodes in ffmpeg to exactly the picture the encoder reconstructed, and the shaders pass Metal's memory validation on an M5 Max. It has not run in production, and the API may change.
 
 ## When you need it
 
