@@ -32,6 +32,7 @@ check tiny 32 32 testsrc2=s=32x32:r=30 --qp 26 || fail=1
 check keyframes 640 360 testsrc2=s=640x360:r=30 --keyint 5 || fail=1
 check keyframes_1s 1280 720 mandelbrot=s=1280x720:r=30 --keyint 8 --kbps 2500 || fail=1
 check intra_detail 854 482 "mandelbrot=s=854x482:r=30,noise=alls=12:allf=t" --keyint 2 --qp 24 || fail=1
+check high_profile 1280 720 testsrc2=s=1280x720:r=30 --high --keyint 6 || fail=1
 check no_deblock 1280 720 testsrc2=s=1280x720:r=30 --no-deblock || fail=1
 check uhd 3840 2160 testsrc2=s=3840x2160:r=30 --kbps 15000 || fail=1
 exit $fail

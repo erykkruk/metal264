@@ -16,6 +16,7 @@ typedef struct {
     int bitrate_kbps;      /* target; ignored when fixed_qp > 0 */
     int fixed_qp;          /* 0 = rate control, else 18..51 */
     int deblock;           /* 1 = in-loop deblocking filter */
+    int high_profile;      /* 1 = announce High profile, for players opened with it; the coding tools stay the same */
     float aq_strength;     /* 0 = same quantizer everywhere; higher favours flat areas */
     float still_strength;  /* 0 = off; higher spends more on places that have not changed for a while */
     int keyframe_interval; /* 0 = only the first frame and on request */

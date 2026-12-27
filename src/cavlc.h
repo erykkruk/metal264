@@ -4,7 +4,7 @@
 #include <vector>
 class Cavlc {
 public:
-    struct Stream { int width, height, fps, mbw, mbh; };
+    struct Stream { int width, height, fps, mbw, mbh; bool high; };
     explicit Cavlc(const Stream &s);
     // One access unit in Annex B form. Sets every macroblock's qp to the one a decoder will use.
     const std::vector<uint8_t> &frame(Macroblock *mbs, const int16_t *coefs, bool idr, int frame_num, int idr_id, int qp, bool deblock);

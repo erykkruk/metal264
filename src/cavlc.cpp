@@ -49,8 +49,11 @@ void Cavlc::nal(int header, Bits &bits) {
 void Cavlc::parameter_sets() {
     static const struct { int mbs_per_s, mbs, idc; } LEVELS[] = {{11880, 396, 20}, {40500, 1620, 30}, {108000, 3600, 31}, {245760, 8192, 40}, {522240, 8704, 42}, {983040, 36864, 51}, {2073600, 36864, 52}};
     int mbs = s.mbw * s.mbh, level = 52; for (auto &l : LEVELS) if (mbs <= l.mbs && mbs * s.fps <= l.mbs_per_s) { level = l.idc; break; }
-    w.put(66, 8); w.put(0xC0, 8); w.put(uint32_t(level), 8); // Baseline + constraint_set0/1 = Constrained Baseline
-    w.ue(0); w.ue(FRAME_NUM_BITS - 4); w.ue(2); w.ue(1); w.put(0, 1); w.ue(uint32_t(s.mbw - 1)); w.ue(uint32_t(s.mbh - 1)); w.put(1, 1); w.put(1, 1);
+    // Baseline with constraint_set0..2: the stream also fits Main and Extended, and 42e0xx is the id every WebRTC peer
+    // knows. The same stream is a legal High one that uses none of High's extra tools (4:2:0, 8 bit, no matrices).
+    if (s.high) { w.put(100, 8); w.put(0, 8); } else { w.put(66, 8); w.put(0xE0, 8); }
+    w.put(uint32_t(level), 8); w.ue(0); if (s.high) { w.ue(1); w.ue(0); w.ue(0); w.put(0, 2); }
+    w.ue(FRAME_NUM_BITS - 4); w.ue(2); w.ue(1); w.put(0, 1); w.ue(uint32_t(s.mbw - 1)); w.ue(uint32_t(s.mbh - 1)); w.put(1, 1); w.put(1, 1);
     int cx = (s.mbw * 16 - s.width) / 2, cy = (s.mbh * 16 - s.height) / 2; w.put(cx || cy, 1); if (cx || cy) { w.ue(0); w.ue(uint32_t(cx)); w.ue(0); w.ue(uint32_t(cy)); }
     w.put(1, 1); w.put(0, 2);                                             // VUI: no aspect ratio, no overscan
     w.put(1, 1); w.put(5, 3); w.put(0, 1); w.put(1, 1); w.put(1, 8); w.put(1, 8); w.put(1, 8); // BT.709, limited range

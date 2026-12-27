@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 - 2026-12-27
+
+- `high_profile`: announce High profile, for players that were opened with it. The GStreamer element does this by itself when downstream asks for `profile=high`.
+- Baseline streams now carry the 42e0xx id that WebRTC peers expect.
+- **Changed:** `m264_config` has a new field, so recompile your code.
+
 ## 0.4.0 - 2026-12-27
 
 - Places that stand still get a lower quantizer (`still_strength`, `--still`).

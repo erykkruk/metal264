@@ -1,4 +1,4 @@
-// metal264 <in.nv12> <width> <height> <out.h264> [--kbps N] [--qp N] [--fps N] [--aq X] [--still X] [--no-deblock] [--keyint N] [--recon out.nv12]
+// metal264 <in.nv12> <width> <height> <out.h264> [--kbps N] [--qp N] [--fps N] [--aq X] [--still X] [--no-deblock] [--high] [--keyint N] [--recon out.nv12]
 // SPDX-License-Identifier: MIT
 #include "../include/metal264.h"
 #include <algorithm>
@@ -7,11 +7,11 @@
 #include <cstring>
 #include <vector>
 int main(int argc, char **argv) {
-    if (argc < 5) { fprintf(stderr, "usage: metal264 in.nv12 width height out.h264 [--kbps N] [--qp N] [--fps N] [--aq X] [--still X] [--no-deblock] [--keyint N] [--recon file]\n"); return 2; }
+    if (argc < 5) { fprintf(stderr, "usage: metal264 in.nv12 width height out.h264 [--kbps N] [--qp N] [--fps N] [--aq X] [--still X] [--no-deblock] [--high] [--keyint N] [--recon file]\n"); return 2; }
     m264_config c; m264_default_config(&c); c.width = atoi(argv[2]); c.height = atoi(argv[3]); const char *recon = nullptr;
     for (int i = 5; i < argc; i++) {
         auto is = [&](const char *n) { return !strcmp(argv[i], n); };
-        if (is("--no-deblock")) c.deblock = 0;
+        if (is("--no-deblock")) c.deblock = 0; else if (is("--high")) c.high_profile = 1;
         else if (i + 1 >= argc) { fprintf(stderr, "bad option %s\n", argv[i]); return 2; }
         else if (is("--kbps")) c.bitrate_kbps = atoi(argv[++i]); else if (is("--qp")) c.fixed_qp = atoi(argv[++i]); else if (is("--still")) c.still_strength = float(atof(argv[++i])); else if (is("--aq")) c.aq_strength = float(atof(argv[++i])); else if (is("--fps")) c.fps = atoi(argv[++i]);
         else if (is("--keyint")) c.keyframe_interval = atoi(argv[++i]); else if (is("--recon")) recon = argv[++i]; else { fprintf(stderr, "bad option %s\n", argv[i]); return 2; }

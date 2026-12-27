@@ -16,7 +16,7 @@ static const gfloat DEFAULT_AQ = 0.3f;
 static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE("sink", GST_PAD_SINK, GST_PAD_ALWAYS,
     GST_STATIC_CAPS("video/x-raw, format=NV12, width=[32,4096,2], height=[32,2304,2], framerate=[1/1,240/1]"));
 static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE("src", GST_PAD_SRC, GST_PAD_ALWAYS,
-    GST_STATIC_CAPS("video/x-h264, stream-format=byte-stream, alignment=au, profile=constrained-baseline"));
+    GST_STATIC_CAPS("video/x-h264, stream-format=byte-stream, alignment=au, profile={constrained-baseline, high}"));
 
 static void close_encoder(Metal264Enc *self) {
     m264_destroy(self->encoder); self->encoder = nullptr;
@@ -29,10 +29,14 @@ static gboolean set_format(GstVideoEncoder *base, GstVideoCodecState *state) {
     m264_config config; m264_default_config(&config); config.width = GST_VIDEO_INFO_WIDTH(&state->info); config.height = GST_VIDEO_INFO_HEIGHT(&state->info);
     config.fps = MAX(1, (GST_VIDEO_INFO_FPS_N(&state->info) + GST_VIDEO_INFO_FPS_D(&state->info) / 2) / GST_VIDEO_INFO_FPS_D(&state->info));
     GST_OBJECT_LOCK(self); config.bitrate_kbps = int(self->bitrate); config.keyframe_interval = int(self->keyframe_interval); config.aq_strength = self->aq; GST_OBJECT_UNLOCK(self);
+    // Constrained Baseline unless downstream takes nothing but High.
+    GstCaps *allowed = gst_pad_get_allowed_caps(GST_VIDEO_ENCODER_SRC_PAD(base)), *baseline = gst_caps_from_string("video/x-h264, profile=constrained-baseline");
+    config.high_profile = allowed && !gst_caps_is_empty(allowed) && !gst_caps_can_intersect(allowed, baseline); if (allowed) gst_caps_unref(allowed); gst_caps_unref(baseline);
     g_atomic_int_set(&self->new_bitrate, 0); char error[256] = ""; self->encoder = m264_create(&config, error, sizeof error);
     if (!self->encoder) { GST_ELEMENT_ERROR(self, LIBRARY, INIT, ("metal264: %s", error), (nullptr)); return FALSE; }
     self->input = gst_video_codec_state_ref(state);
-    gst_video_codec_state_unref(gst_video_encoder_set_output_state(base, gst_static_pad_template_get_caps(&src_template), state));
+    GstCaps *out = gst_caps_new_simple("video/x-h264", "stream-format", G_TYPE_STRING, "byte-stream", "alignment", G_TYPE_STRING, "au", "profile", G_TYPE_STRING, config.high_profile ? "high" : "constrained-baseline", nullptr);
+    gst_video_codec_state_unref(gst_video_encoder_set_output_state(base, out, state));
     gst_video_encoder_set_latency(base, 0, 0); return gst_video_encoder_negotiate(base);
 }
 static GstFlowReturn handle_frame(GstVideoEncoder *base, GstVideoCodecFrame *frame) {
@@ -73,4 +77,4 @@ static void metal264enc_class_init(Metal264EncClass *klass) {
 static void metal264enc_init(Metal264Enc *self) { self->encoder = nullptr; self->input = nullptr; self->bitrate = DEFAULT_BITRATE_KBPS; self->keyframe_interval = 0; self->aq = DEFAULT_AQ; self->new_bitrate = 0; }
 static gboolean plugin_init(GstPlugin *plugin) { GST_DEBUG_CATEGORY_INIT(metal264enc_debug, "metal264enc", 0, "metal264 encoder"); return gst_element_register(plugin, "metal264enc", GST_RANK_NONE, metal264enc_get_type()); }
 #define PACKAGE "metal264"
-GST_PLUGIN_DEFINE(GST_VERSION_MAJOR, GST_VERSION_MINOR, metal264, "metal264 H.264 encoder", plugin_init, "0.3.0", "MIT/X11", "metal264", "https://github.com/erykkruk/metal264")
+GST_PLUGIN_DEFINE(GST_VERSION_MAJOR, GST_VERSION_MINOR, metal264, "metal264 H.264 encoder", plugin_init, "0.5.0", "MIT/X11", "metal264", "https://github.com/erykkruk/metal264")

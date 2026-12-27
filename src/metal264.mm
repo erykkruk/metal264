@@ -70,7 +70,7 @@ struct m264_encoder {
     id<MTLCommandQueue> queue; id<MTLBuffer> source[2], rec[2], mbs[2], coefs, count, list, indirect, planes, choice; std::unique_ptr<Cavlc> cavlc; RateControl rc;
     id<MTLCommandBuffer> pending = nil; bool idr = false; int qp = 0;
 };
-void m264_default_config(m264_config *c) { *c = {1920, 1080, 30, 4500, 0, 1, DEFAULT_AQ, DEFAULT_STILL, 0}; }
+void m264_default_config(m264_config *c) { *c = {1920, 1080, 30, 4500, 0, 1, 0, DEFAULT_AQ, DEFAULT_STILL, 0}; }
 m264_encoder *m264_create(const m264_config *cfg, char *error, size_t error_size) {
     auto fail = [&](const char *why) -> m264_encoder * { if (error && error_size) snprintf(error, error_size, "%s", why); return nullptr; };
     if (cfg->width < 32 || cfg->height < 32 || cfg->width > 4096 || cfg->height > 2304 || (cfg->width | cfg->height) & 1) return fail("unsupported size");
@@ -86,7 +86,7 @@ m264_encoder *m264_create(const m264_config *cfg, char *error, size_t error_size
         e->list = buf(n * 4, MTLResourceStorageModePrivate); e->indirect = buf(24, MTLResourceStorageModePrivate); e->planes = buf(luma * 4, MTLResourceStorageModePrivate); e->choice = buf(n * 64, MTLResourceStorageModeShared);
         for (int i = 0; i < 2; i++) { e->rec[i] = buf(pic, MTLResourceStorageModeShared); e->mbs[i] = buf(n * sizeof(Macroblock), MTLResourceStorageModeShared); }
         if (!ok || !e->queue) return fail("out of memory");
-        e->cavlc = std::make_unique<Cavlc>(Cavlc::Stream{cfg->width, cfg->height, cfg->fps, e->mbw, e->mbh}); m264_set_bitrate(e.get(), cfg->bitrate_kbps); return e.release();
+        e->cavlc = std::make_unique<Cavlc>(Cavlc::Stream{cfg->width, cfg->height, cfg->fps, e->mbw, e->mbh, cfg->high_profile != 0}); m264_set_bitrate(e.get(), cfg->bitrate_kbps); return e.release();
     }
 }
 void m264_destroy(m264_encoder *e) { if (e && e->pending) [e->pending waitUntilCompleted]; delete e; }
