@@ -5,7 +5,7 @@
 
 metal264 is an open source, real-time **H.264 / AVC video encoder written in Metal compute shaders** for Apple silicon Macs. It does not use VideoToolbox or the media engine, so it keeps working after the hardware encoder is full: cloud gaming, pixel streaming, WebRTC servers, multi-camera recording, Mac render farms.
 
-**Status: early prototype.** Every test stream decodes in ffmpeg to exactly the picture the encoder reconstructed. It has not run in production, and the API may change.
+**Status: early prototype.** Every test stream decodes in ffmpeg to exactly the picture the encoder reconstructed, and the shaders pass Metal's memory validation. It has not run in production, and the API may change.
 
 ## When you need it
 
@@ -26,11 +26,11 @@ M5 Max, 1080p, 8 seconds of an animated game scene at about 4.35 Mb/s, quality m
 
 | | metal264 | VideoToolbox (Baseline, real time) |
 |---|---|---|
-| PSNR luma | 44.1 dB | 43.3 dB |
-| SSIM luma | 0.9908 | 0.9933 |
+| PSNR luma | 44.0 dB | 43.3 dB |
+| SSIM luma | 0.9915 | 0.9933 |
 | GPU time per frame | 0.5 ms | none |
 | CPU time per frame | 0.7 ms | not measured |
-| Total, nothing else on the GPU | about 2,000 to 2,400 fps with 20 processes | 17 x 1080p30 |
+| Total, nothing else on the GPU | about 2,400 fps with 20 processes | 17 x 1080p30 |
 
 This is one clip on one machine, with large still areas that suit the encoder. Camera footage will be slower and look worse. Results from other Macs are very welcome: [open a benchmark report](https://github.com/erykkruk/metal264/issues/new?template=benchmark.yml).
 
@@ -51,6 +51,7 @@ ffmpeg -r 30 -i out.h264 -c copy out.mp4
 | `--kbps N` | target bitrate, default 4500 |
 | `--qp N` | constant quantizer 18 to 51 instead of a bitrate |
 | `--fps N` | frame rate, default 30 |
+| `--aq X` | adaptive quantization: 0 is off, default 0.3, higher favours flat areas |
 | `--keyint N` | keyframe every N frames; default is only the first |
 | `--no-deblock` | turn the in-loop filter off |
 | `--recon file` | also write the reconstructed picture |
@@ -71,7 +72,12 @@ if (m264_encode_nv12(encoder, y, y_stride, uv, uv_stride, /*force_keyframe*/ 0, 
 m264_destroy(encoder);
 ```
 
-Link `build/libmetal264.a` with `-framework Metal -framework Foundation -lc++`. Use one encoder from one thread at a time. The full API is in [`include/metal264.h`](include/metal264.h).
+Two more ways in:
+
+- **`m264_encode_pixel_buffer`** takes a `CVPixelBufferRef` (32BGRA or 420v) from a screen capture, a renderer or a decoder. The GPU reads it in place and converts the colours, so the CPU never touches the picture.
+- **`m264_submit_*` and `m264_receive`** split the call, so your thread is free while the GPU works.
+
+Link `build/libmetal264.a` with `-framework Metal -framework Foundation -framework CoreVideo -framework IOSurface -lc++`. Use one encoder from one thread at a time. The full API is in [`include/metal264.h`](include/metal264.h).
 
 ## How it works
 
@@ -91,8 +97,8 @@ Unified memory lets each processor do what it is good at, without copying a pict
 | Profile | Constrained Baseline: plays in browsers, on phones and TVs, and over WebRTC |
 | Frames | I and P, one reference, no reordering, keyframe on request |
 | Prediction | 16x16 inter with quarter-sample motion, 16x16 intra in keyframes |
-| Input | NV12, BT.709, limited range, even sizes up to 4096x2304 |
-| Rate control | constant bitrate or constant QP, with a limit on frame size |
+| Input | NV12 in memory, or an IOSurface in 32BGRA or 420v; BT.709 limited range out; even sizes up to 4096x2304 |
+| Rate control | constant bitrate or constant QP, adaptive quantization, a limit on frame size |
 
 Not supported: B frames, CABAC, High profile, 10-bit, HEVC, AV1, Intel Macs.
 

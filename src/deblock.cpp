@@ -84,9 +84,8 @@ void chroma_horizontal(uint8_t *q, int st, const Edge &e, bool strong) {
     V p1 = vld1q_u8(q - 2 * st), p0 = vld1q_u8(q - st), q0 = vld1q_u8(q), q1 = vld1q_u8(q + st); chroma(p1, p0, q0, q1, e, strong); vst1q_u8(q - st, p0); vst1q_u8(q, q0);
 }
 }
-void deblock_picture(uint8_t *pic, const Macroblock *mbs, int mbw, int mbh, int qp, int qpc) {
-    if (!ALPHA[qp]) return;
-    const int st = mbw * 16; Edge luma = {{}, ALPHA[qp], BETA[qp], TC0[qp]}, chr = {{}, ALPHA[qpc], BETA[qpc], TC0[qpc]};
+void deblock_picture(uint8_t *pic, const Macroblock *mbs, int mbw, int mbh, const int *chroma_qp) {
+    const int st = mbw * 16;
     for (int my = 0; my < mbh; my++) for (int mx = 0; mx < mbw; mx++) {
         const Macroblock &m = mbs[my * mbw + mx]; uint8_t *l = pic + my * 16 * st + mx * 16, *c = pic + st * mbh * 16 + my * 8 * st + mx * 16; bool intra = m.type == MB_INTRA16;
         for (int dir = 0; dir < 2; dir++) {
@@ -100,6 +99,8 @@ void deblock_picture(uint8_t *pic, const Macroblock *mbs, int mbw, int mbh, int 
                     bs[k] = (e ? intra : any_intra) ? (e ? 3 : 4) : ((m.nonzero >> b) | ((e ? m.nonzero : nb.nonzero) >> nbk)) & 1 ? 2 : !e && moved; sum += bs[k];
                 }
                 if (!sum) continue;
+                int a = e ? m.qp : (m.qp + nb.qp + 1) >> 1, b = e ? chroma_qp[m.qp] : (chroma_qp[m.qp] + chroma_qp[nb.qp] + 1) >> 1;
+                Edge luma = {{}, ALPHA[a], BETA[a], TC0[a]}, chr = {{}, ALPHA[b], BETA[b], TC0[b]};
                 memcpy(luma.bs, bs, 4); memcpy(chr.bs, bs, 4); bool strong = bs[0] == 4;
                 if (dir) luma_horizontal(l + e * 4 * st, st, luma, strong); else luma_vertical(l + e * 4, st, luma, strong);
                 if (!(e & 1)) { if (dir) chroma_horizontal(c + e * 2 * st, st, chr, strong); else chroma_vertical(c + e * 4, st, chr, strong); }

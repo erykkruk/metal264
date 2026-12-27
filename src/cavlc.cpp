@@ -81,15 +81,16 @@ void Cavlc::block(const int16_t *c, int max, int nc, int *total_out) {
     if (total < max) { if (nc < 0) w.put(DC_ZEROS_CODE[total - 1][zeros], DC_ZEROS_LEN[total - 1][zeros]); else w.put(ZEROS_CODE[total - 1][zeros], ZEROS_LEN[total - 1][zeros]); }
     for (int i = 0; i < total - 1 && zeros > 0; i++) { int t = std::min(zeros, 7) - 1; w.put(RUN_CODE[t][run[i]], RUN_LEN[t][run[i]]); zeros -= run[i]; }
 }
-const std::vector<uint8_t> &Cavlc::frame(const Macroblock *mbs, const int16_t *coefs, bool idr, int frame_num, int idr_id, int qp, bool deblock) {
+const std::vector<uint8_t> &Cavlc::frame(Macroblock *mbs, const int16_t *coefs, bool idr, int frame_num, int idr_id, int qp, bool deblock) {
     out.clear(); if (idr) parameter_sets();
     w.ue(0); w.ue(idr ? 7 : 5); w.ue(0); w.put(uint32_t(frame_num) & ((1 << FRAME_NUM_BITS) - 1), FRAME_NUM_BITS);
     if (idr) { w.ue(uint32_t(idr_id)); w.put(0, 2); } else { w.put(0, 1); w.put(0, 1); w.put(0, 1); }
     w.se(qp - PPS_QP); w.ue(deblock ? 0 : 1); if (deblock) { w.se(0); w.se(0); }
-    const int bw = s.mbw; int skip = 0;
+    const int bw = s.mbw; int skip = 0, last_qp = qp;
     for (int my = 0; my < s.mbh; my++) for (int mx = 0; mx < bw; mx++) {
-        int mb = my * bw + mx; const Macroblock &m = mbs[mb]; uint8_t *ln = &luma_n[size_t(mb) * 16], *cn = &chroma_n[size_t(mb) * 8]; bool left = mx > 0, top = my > 0;
+        int mb = my * bw + mx; Macroblock &m = mbs[mb]; uint8_t *ln = &luma_n[size_t(mb) * 16], *cn = &chroma_n[size_t(mb) * 8]; bool left = mx > 0, top = my > 0;
         std::memset(ln, 0, 16); std::memset(cn, 0, 8);
+        int wanted_qp = m.qp; if (!idr && !m.cbp) m.qp = uint8_t(last_qp); // without a residual a decoder keeps the previous QP
         if (!idr) {
             int16_t *mv = &mvs[size_t(mb) * 2]; mv[0] = m.mvx; mv[1] = m.mvy; bool corner = top && mx < bw - 1, diag = top && left;
             const int16_t zero[2] = {0, 0}, *a = left ? mv - 2 : zero, *b = top ? mv - 2 * bw : zero, *c = corner ? mv - 2 * bw + 2 : diag ? mv - 2 * bw - 2 : zero;
@@ -99,7 +100,7 @@ const std::vector<uint8_t> &Cavlc::frame(const Macroblock *mbs, const int16_t *c
             if (!m.cbp && m.mvx == (still ? 0 : px) && m.mvy == (still ? 0 : py)) { skip++; continue; }
             w.ue(uint32_t(skip)); skip = 0; w.ue(0); w.se(m.mvx - px); w.se(m.mvy - py); w.ue(CBP_INTER[m.cbp]); if (!m.cbp) continue;
         } else { w.ue(uint32_t(1 + m.mode + 4 * (m.cbp >> 4) + ((m.cbp & 15) ? 12 : 0))); w.ue(m.chroma_mode); }
-        w.se(0); const int16_t *co = coefs + size_t(mb) * COEF_PER_MB;
+        w.se(wanted_qp - last_qp); last_qp = wanted_qp; const int16_t *co = coefs + size_t(mb) * COEF_PER_MB;
         auto context = [&](const uint8_t *n, int here, int width, bool l, bool t, int x, int y, int per, int rows) {
             int na = x ? n[here - 1] : l ? n[here - per + width - 1] : -1, nb = y ? n[here - width] : t ? n[here - per * bw + width * (rows - 1)] : -1;
             return na >= 0 && nb >= 0 ? (na + nb + 1) >> 1 : na >= 0 ? na : nb >= 0 ? nb : 0; };

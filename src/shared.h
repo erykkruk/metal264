@@ -9,5 +9,5 @@ typedef int16_t m_i16; typedef uint8_t m_u8; typedef uint32_t m_u32; typedef int
 enum { MB_INTER = 0, MB_INTRA16 = 1 };
 // Per-macroblock coefficient layout, zigzag order inside each block, luma blocks in raster order.
 enum { COEF_LUMA = 0, COEF_LUMA_DC = 256, COEF_CHROMA_DC = 272, COEF_CHROMA_AC = 280, COEF_PER_MB = 408 };
-struct FrameParams { m_i32 width, height, mbw, mbh, qp, qpc, lambda, diagonal; };
-struct Macroblock { m_i16 mvx, mvy; m_u8 type, mode, chroma_mode, cbp; m_u32 nonzero; };
+struct FrameParams { m_i32 width, height, mbw, mbh, source_width, source_height, qp, qpc, lambda, diagonal; float aq; };
+struct Macroblock { m_i16 mvx, mvy; m_u8 type, mode, chroma_mode, cbp; m_u32 nonzero; m_u8 qp, unused[3]; };

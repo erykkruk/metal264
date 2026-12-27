@@ -16,6 +16,8 @@ check() { # name width height source options...
     cmp -s "$T/$n.rec" "$T/$n.dec" || { echo "FAIL $n (picture differs)"; cmp "$T/$n.rec" "$T/$n.dec"; return 1; }
     echo "ok   $n: $(tail -1 "$T/$n.log")"
 }
+${validation[@]+"${validation[@]}"} build/api_test 2> "$T/api.gpu" || fail=1
+grep -v "Validation Enabled" "$T/api.gpu" | head -5 | grep . && { echo "FAIL api (Metal validation)"; fail=1; }
 cut='testsrc2=s=1280x720:r=30:d=0.4[a];mandelbrot=s=1280x720:r=30,trim=duration=0.4,setsar=1[b];[a][b]concat'
 check pattern_1080 1920 1080 testsrc2=s=1920x1080:r=30 || fail=1
 check pattern_720_lowrate 1280 720 testsrc2=s=1280x720:r=30 --kbps 500 || fail=1

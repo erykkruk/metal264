@@ -1,5 +1,5 @@
 CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -fobjc-arc -mmacosx-version-min=13.0
-LIBS = -framework Metal -framework Foundation
+LIBS = -framework Metal -framework Foundation -framework CoreVideo -framework IOSurface
 build/metal264: tools/metal264.cpp build/libmetal264.a
 	$(CXX) $(CXXFLAGS) $< build/libmetal264.a $(LIBS) -o $@
 build/libmetal264.a: build/metal264.o build/cavlc.o build/deblock.o
@@ -20,10 +20,12 @@ build/quality: tools/quality.c
 build/vtbench: tools/vtbench.swift
 	mkdir -p build
 	swiftc -O -swift-version 5 $< -o $@
+build/api_test: tests/api.mm build/libmetal264.a
+	$(CXX) $(CXXFLAGS) $< build/libmetal264.a $(LIBS) -o $@
 tools: build/quality build/vtbench
-test: build/metal264
+test: build/metal264 build/api_test
 	tests/run.sh
-validate: build/metal264
+validate: build/metal264 build/api_test
 	VALIDATE=1 tests/run.sh
 clean:
 	rm -rf build

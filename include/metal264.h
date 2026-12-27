@@ -1,6 +1,7 @@
 /* metal264: H.264 Constrained Baseline encoder on Metal compute. SPDX-License-Identifier: MIT */
 #ifndef METAL264_H
 #define METAL264_H
+#include <CoreVideo/CVPixelBuffer.h>
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
@@ -15,6 +16,7 @@ typedef struct {
     int bitrate_kbps;      /* target; ignored when fixed_qp > 0 */
     int fixed_qp;          /* 0 = rate control, else 18..51 */
     int deblock;           /* 1 = in-loop deblocking filter */
+    float aq_strength;     /* 0 = same quantizer everywhere; higher favours flat areas */
     int keyframe_interval; /* 0 = only the first frame and on request */
 } m264_config;
 
@@ -31,9 +33,17 @@ void m264_default_config(m264_config *config);
 /* NULL on failure; the reason goes to `error` when given. */
 m264_encoder *m264_create(const m264_config *config, char *error, size_t error_size);
 void m264_destroy(m264_encoder *encoder);
-/* NV12, BT.709 limited range. Returns 0 on success. */
+/* Encode one picture and wait for it. 0 on success, -1 on failure. */
 int m264_encode_nv12(m264_encoder *encoder, const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride,
-                     int force_keyframe, m264_packet *packet);
+                     int force_keyframe, m264_packet *packet); /* BT.709, limited range */
+int m264_encode_pixel_buffer(m264_encoder *encoder, CVPixelBufferRef pixels, int force_keyframe, m264_packet *packet);
+
+/* The same in two steps: submit returns at once, receive waits. One picture at a time: receive before the next
+   submit. A pixel buffer must not change until its receive returns. It needs an IOSurface, the encoder's size
+   and format 32BGRA or 420v, and is read by the GPU without a copy on the CPU. */
+int m264_submit_nv12(m264_encoder *encoder, const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride, int force_keyframe);
+int m264_submit_pixel_buffer(m264_encoder *encoder, CVPixelBufferRef pixels, int force_keyframe);
+int m264_receive(m264_encoder *encoder, m264_packet *packet);
 void m264_set_bitrate(m264_encoder *encoder, int bitrate_kbps);
 /* Copies the reconstructed picture (what a decoder shows) as tight NV12. */
 void m264_copy_reconstruction(const m264_encoder *encoder, uint8_t *nv12);

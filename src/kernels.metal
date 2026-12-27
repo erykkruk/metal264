@@ -3,12 +3,25 @@ constant int QUANT[6][3] = {{13107,5243,8066},{11916,4660,7490},{10082,4194,6554
 constant int DEQUANT[6][3] = {{10,16,13},{11,18,14},{13,20,16},{14,23,18},{16,25,20},{18,29,23}};
 constant int POS_CLASS[16] = {0,2,0,2, 2,1,2,1, 0,2,0,2, 2,1,2,1};
 constant int ZIGZAG[16] = {0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15};
+constant float AQ_NEUTRAL = 14.5, AQ_RANGE = 6; constant int MIN_MB_QP = 14;
 constant int MAX_LEVEL = 2000; // keeps CAVLC level_prefix <= 15, as Baseline requires
 
 typedef device const uchar *Pixels;
 inline int4 load4(Pixels p) { return int4(*(device const packed_uchar4 *)p); }
 inline void store4(device uchar *p, int4 v) { *(device packed_uchar4 *)p = packed_uchar4(uchar4(clamp(v, 0, 255))); }
 inline int sum4(int4 v) { return v.x + v.y + v.z + v.w; }
+
+// ---- Quantizer per macroblock. ----
+constant uchar CHROMA_QP[52] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39};
+inline FrameParams with_qp(FrameParams p, int qp) { p.qp = qp; p.qpc = CHROMA_QP[qp]; p.lambda = max(1, int(rint(exp2(float(qp - 12) / 6)))); return p; }
+// Errors show in flat areas and hide in busy ones, so the quantizer follows the log of the variance.
+inline int adaptive_qp(FrameParams p, Pixels luma) {
+    if (p.aq <= 0) return p.qp;
+    int sum = 0, squares = 0;
+    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x += 4) { int4 v = load4(luma + y * p.width + x); sum += sum4(v); squares += sum4(v * v); }
+    float energy = float(squares) - float(sum) * float(sum) / 256;
+    return clamp(p.qp + int(rint(clamp(p.aq * (log2(max(energy, 1.0f)) - AQ_NEUTRAL), -AQ_RANGE, AQ_RANGE))), MIN_MB_QP, 51);
+}
 
 // ---- 4x4 transform. A block is four rows of int4. ----
 inline void transpose4(thread int4 *m) {
@@ -82,10 +95,10 @@ int code_chroma(Pixels src, device uchar *rec, int stride, thread const uchar *p
 }
 
 // ---- Pass 1 of a P frame: macroblocks that did not change are copied, the rest go to a work list. ----
-kernel void classify(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(1)]], Pixels ref [[buffer(2)]], device uchar *rec [[buffer(3)]],
+kernel void classify(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], Pixels ref [[buffer(2)]], device uchar *rec [[buffer(3)]],
                      device Macroblock *mbs [[buffer(4)]], device atomic_uint *count [[buffer(5)]], device uint *list [[buffer(6)]],
                      uint2 id [[thread_position_in_grid]]) {
-    int st = p.width, ls = int(id.y) * 16 * st + int(id.x) * 16, cs = st * p.height + int(id.y) * 8 * st + int(id.x) * 16;
+    int st = frame.width, ls = int(id.y) * 16 * st + int(id.x) * 16; FrameParams p = with_qp(frame, adaptive_qp(frame, src + ls)); int cs = st * p.height + int(id.y) * 8 * st + int(id.x) * 16;
     // SAD of a 4x4 block below ~2 quantizer steps cannot produce a nonzero level.
     int limit = (DEQUANT[p.qp % 6][0] << (p.qp / 6)) >> 3, climit = (DEQUANT[p.qpc % 6][0] << (p.qpc / 6)) >> 3, worst = 0, cworst = 0;
     for (int by = 0; by < 16; by += 4) {
@@ -98,14 +111,15 @@ kernel void classify(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(
         for (int y = by; y < by + 4; y++) for (int x = 0; x < 16; x += 4) { int4 d = abs(load4(src + cs + y * st + x) - load4(ref + cs + y * st + x)); s[(x >> 3) * 2] += d.x + d.z; s[(x >> 3) * 2 + 1] += d.y + d.w; }
         cworst = max(cworst, max(max(s.x, s.y), max(s.z, s.w)));
     }
-    uint mb = id.y * uint(p.mbw) + id.x;
+    uint mb = id.y * uint(p.mbw) + id.x; Macroblock m = {}; m.qp = uchar(p.qp); mbs[mb] = m;
     if (worst >= limit || cworst >= climit) { list[atomic_fetch_add_explicit(count, 1, memory_order_relaxed)] = mb; return; }
     for (int y = 0; y < 16; y++) *(device packed_uint4 *)(rec + ls + y * st) = *(device const packed_uint4 *)(ref + ls + y * st);
     for (int y = 0; y < 8; y++) *(device packed_uint4 *)(rec + cs + y * st) = *(device const packed_uint4 *)(ref + cs + y * st);
-    Macroblock m = {}; mbs[mb] = m;
 }
-kernel void indirect_args(device const uint *count [[buffer(0)]], device uint *args [[buffer(1)]]) {
-    args[0] = (*count + 31) / 32; args[1] = 1; args[2] = 1;
+// Sizes the next two passes; a frame without changes skips both.
+kernel void indirect_args(constant FrameParams &p [[buffer(0)]], device const uint *count [[buffer(5)]], device uint *args [[buffer(10)]]) {
+    bool any = *count > 0; args[0] = (*count + 31) / 32; args[1] = 1; args[2] = 1;
+    args[3] = any ? uint(p.width / 4 + 31) / 32 : 0; args[4] = uint(p.height) / 4; args[5] = 1;
 }
 
 // ---- Luma sub-pixel prediction (8.4.2.2.1), four pixels at a time. ----
@@ -118,6 +132,7 @@ inline int4 avg(int4 a, int4 b) { return (a + b + 1) >> 1; }
 // The reference as four planes: full, half-right, half-down, half-both. Computed once per frame, so a
 // search step is two loads instead of up to 36.
 kernel void interpolate(constant FrameParams &p [[buffer(0)]], Pixels ref [[buffer(2)]], device uchar *planes [[buffer(9)]], uint2 id [[thread_position_in_grid]]) {
+    if (int(id.x) >= p.width / 4) return;
     int st = p.width, o = int(id.y) * st + int(id.x) * 4, n = st * p.height; Pixels r = ref + o;
     store4(planes + o, load4(r)); // vectors never read half samples this close to an edge, see try_mv
     if (int(id.x) == 0 || int(id.x) >= st / 4 - 1 || int(id.y) < 2 || int(id.y) >= p.height - 3) {
@@ -156,11 +171,11 @@ void try_mv(thread Search &s, int2 mv) {
 }
 
 // ---- Pass 2 of a P frame: motion search, residual and reconstruction of the listed macroblocks. ----
-kernel void encode_inter(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(1)]], Pixels ref [[buffer(2)]], device uchar *rec [[buffer(3)]],
+kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], Pixels ref [[buffer(2)]], device uchar *rec [[buffer(3)]],
                          device Macroblock *mbs [[buffer(4)]], device const uint *count [[buffer(5)]], device const uint *list [[buffer(6)]],
                          device short *coefs [[buffer(7)]], device const Macroblock *prev [[buffer(8)]], Pixels planes [[buffer(9)]], uint tid [[thread_position_in_grid]]) {
     if (tid >= *count) return;
-    int mb = int(list[tid]), mx = mb % p.mbw, my = mb / p.mbw, st = p.width, ls = my * 16 * st + mx * 16, uv = st * p.height, cs = uv + my * 8 * st + mx * 16;
+    int mb = int(list[tid]); FrameParams p = with_qp(frame, mbs[mb].qp); int mx = mb % p.mbw, my = mb / p.mbw, st = p.width, ls = my * 16 * st + mx * 16, uv = st * p.height, cs = uv + my * 8 * st + mx * 16;
     Search s = {src + ls, planes, st, p.width, p.height, mx * 16, my * 16, p.lambda, int2(0), int2(0), INT_MAX};
     s.pmv = int2(prev[mb].mvx, prev[mb].mvy);
     try_mv(s, int2(0));
@@ -182,13 +197,13 @@ kernel void encode_inter(constant FrameParams &p [[buffer(0)]], Pixels src [[buf
         }
     }
     int2 mv = s.best, i = mv >> 2, f = mv & 3; Predictor r = predictor(planes, uv, st, int2(mx, my) * 16 + i, f); device short *coef = coefs + mb * COEF_PER_MB;
-    Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, 0, 0};
+    Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, 0, 0, uchar(p.qp), {0, 0, 0}};
     for (int q = 0; q < 4; q++) {
         thread short level[4][16]; int4 pred[4][4]; int cost = 0, qx = (q & 1) * 8, qy = (q >> 1) * 8;
         for (int b = 0; b < 4; b++) {
             int bx = qx + (b & 1) * 4, by = qy + (b >> 1) * 4; int4 m[4];
             for (int y = 0; y < 4; y++) { pred[b][y] = predict4(r, (by + y) * st + bx); m[y] = load4(src + ls + (by + y) * st + bx) - pred[b][y]; }
-            forward4x4(m); cost += quantize_block(m, level[b], p.qp, 0, 6);
+            forward4x4(m); cost += quantize_block(m, level[b], p.qp, 0, 4);
         }
         bool coded = cost > 2; if (coded) out.cbp |= 1 << q;
         for (int b = 0; b < 4; b++) {
@@ -212,11 +227,11 @@ kernel void encode_inter(constant FrameParams &p [[buffer(0)]], Pixels src [[buf
 }
 
 // ---- Intra frame, one anti-diagonal of macroblocks per dispatch. ----
-kernel void encode_intra(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(1)]], device uchar *rec [[buffer(3)]], device Macroblock *mbs [[buffer(4)]],
+kernel void encode_intra(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], device uchar *rec [[buffer(3)]], device Macroblock *mbs [[buffer(4)]],
                          device short *coefs [[buffer(7)]], uint tid [[thread_position_in_grid]]) {
-    int mx = max(0, p.diagonal - p.mbh + 1) + int(tid), my = p.diagonal - mx, mb = my * p.mbw + mx, st = p.width;
-    int ls = my * 16 * st + mx * 16, cs = st * p.height + my * 8 * st + mx * 16; bool left = mx > 0, top = my > 0;
-    device short *coef = coefs + mb * COEF_PER_MB; Macroblock out = {0, 0, MB_INTRA16, 2, 0, 0, 0};
+    int mx = max(0, frame.diagonal - frame.mbh + 1) + int(tid), my = frame.diagonal - mx, mb = my * frame.mbw + mx, st = frame.width, ls = my * 16 * st + mx * 16;
+    FrameParams p = with_qp(frame, adaptive_qp(frame, src + ls)); int cs = st * p.height + my * 8 * st + mx * 16; bool left = mx > 0, top = my > 0;
+    device short *coef = coefs + mb * COEF_PER_MB; Macroblock out = {0, 0, MB_INTRA16, 2, 0, 0, 0, uchar(p.qp), {0, 0, 0}};
     int dc = 0; if (top) for (int i = 0; i < 16; i++) dc += rec[ls - st + i]; if (left) for (int i = 0; i < 16; i++) dc += rec[ls + i * st - 1];
     dc = top && left ? (dc + 16) >> 5 : top || left ? (dc + 8) >> 4 : 128;
     int3 sad = 0;
@@ -260,4 +275,21 @@ kernel void encode_intra(constant FrameParams &p [[buffer(0)]], Pixels src [[buf
         cp[pl * 64 + y * 8 + x] = out.chroma_mode == 0 ? uchar(cdc[pl][(y >> 2) * 2 + (x >> 2)]) : out.chroma_mode == 1 ? rec[cs + y * st - 2 + pl] : rec[cs - st + x * 2 + pl];
     out.cbp |= uchar(code_chroma(src + cs, rec + cs, st, cp, coef, p.qpc, 3) << 4);
     mbs[mb] = out;
+}
+
+// ---- Input from an IOSurface: read on the GPU, extended to whole macroblocks, one 2x2 block per thread. ----
+kernel void stage_nv12(constant FrameParams &p [[buffer(0)]], device uchar *out [[buffer(1)]], texture2d<uint, access::read> luma [[texture(0)]], texture2d<uint, access::read> chroma [[texture(1)]],
+                       uint2 id [[thread_position_in_grid]]) {
+    int2 at = int2(id) * 2, last = int2(p.source_width, p.source_height) - 1;
+    for (int i = 0; i < 4; i++) { int2 q = at + int2(i & 1, i >> 1); out[q.y * p.width + q.x] = uchar(luma.read(uint2(min(q, last))).r); }
+    uint2 c = chroma.read(uint2(min(int2(id), last / 2))).rg; device uchar *uv = out + p.width * p.height + int(id.y) * p.width + int(id.x) * 2; uv[0] = uchar(c.x); uv[1] = uchar(c.y);
+}
+kernel void stage_bgra(constant FrameParams &p [[buffer(0)]], device uchar *out [[buffer(1)]], texture2d<float, access::read> image [[texture(0)]], uint2 id [[thread_position_in_grid]]) {
+    int2 at = int2(id) * 2, last = int2(p.source_width, p.source_height) - 1; float3 mean = 0; const float3 weights = float3(0.2126, 0.7152, 0.0722); // BT.709
+    for (int i = 0; i < 4; i++) {
+        int2 q = at + int2(i & 1, i >> 1); float3 c = image.read(uint2(min(q, last))).rgb; mean += c * 0.25;
+        out[q.y * p.width + q.x] = uchar(rint(16 + 219 * dot(c, weights)));
+    }
+    float y = dot(mean, weights); device uchar *uv = out + p.width * p.height + int(id.y) * p.width + int(id.x) * 2;
+    uv[0] = uchar(rint(128 + 224 * (mean.b - y) / 1.8556)); uv[1] = uchar(rint(128 + 224 * (mean.r - y) / 1.5748));
 }

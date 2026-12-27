@@ -8,21 +8,22 @@
 | `src/cavlc.cpp` | parameter sets, slice header, macroblock syntax, CAVLC |
 | `src/deblock.cpp` | in-loop filter, NEON |
 | `src/shared.h` | structures used by both the CPU and the GPU |
-| `tests/run.sh` | conformance tests |
+| `tests/run.sh`, `tests/api.mm` | conformance and API tests |
 
-The shaders are embedded in the library as source and compiled when an encoder is created.
+The shaders are embedded in the library as source. The first encoder in a process compiles them and the others share the result.
 
 ## One P frame
 
 | Step | Where | Clause |
 |---|---|---|
+| `stage_nv12`, `stage_bgra` | GPU, only for pixel buffers | |
 | `classify` | GPU, one thread per macroblock | |
 | `interpolate` | GPU, one thread per 4 samples | 8.4.2.2.1 |
 | `encode_inter` | GPU, indirect dispatch over the work list | 8.4, 8.5 |
 | CAVLC | CPU | 7.3, 9.2 |
 | Deblocking | CPU | 8.7 |
 
-**Classify.** If the difference of every 4x4 block from the previous picture is below about two quantizer steps, no coefficient can survive quantization. The macroblock is copied and never searched.
+**Classify.** If the difference of every 4x4 block from the previous picture is below about two quantizer steps, no coefficient can survive quantization. The macroblock is copied and never searched. This pass also chooses the quantizer of each macroblock. If nothing changed, the next two passes are skipped.
 
 **Interpolate.** Four planes: full, half right, half down, half both. Every quarter position is the average of two samples from them, so a search step costs two loads per four pixels instead of up to 36. This made the whole encoder about five times faster with an identical bitstream.
 
@@ -40,11 +41,23 @@ The filter must follow macroblock order. On the GPU that means 254 dependent dis
 
 ## Rate control
 
-One QP per frame, predicted from the bits and QP of earlier frames. A frame larger than 6 average frames (10 for a keyframe) is encoded again at a higher QP, up to four times. The GPU pass is cheap, and a huge frame would stall a viewer on a constant-rate link.
+One base QP per frame, predicted from the bits and QP of earlier frames. Each macroblock moves away from it with the logarithm of its variance, because errors show in flat areas and hide in busy ones. A macroblock without a residual cannot carry a QP: the decoder keeps the previous one, so the CPU writes that value back before the deblocking filter uses it. A frame larger than 6 average frames (10 for a keyframe) is encoded again at a higher QP, up to four times. The GPU pass is cheap, and a huge frame would stall a viewer on a constant-rate link.
 
 ## Known weak spots
 
-- One QP for the whole picture: after a scene cut, a still background can stay soft for a while.
+- After a scene cut, a still background can stay soft for a while.
+- Still areas are found one frame at a time. Nothing remembers that a region has been still for long.
 - New content in a P frame is coded as an inter residual, because there is no intra in P frames yet.
-- The input picture is copied once on the CPU.
-- `m264_encode_nv12` waits for the GPU.
+- One picture in flight per encoder.
+
+## Tried and rejected
+
+On the game clip, at 4.35 Mb/s:
+
+| Change | Result |
+|---|---|
+| Deblocking on the GPU | 6 ms per frame instead of 0.2 ms on the CPU |
+| Search every changed macroblock | PSNR 0.5 dB lower |
+| Search only clearly changed macroblocks | PSNR 0.3 dB lower, 5% less GPU time |
+| Keep isolated small coefficients | SSIM +0.0003, PSNR 0.2 dB lower |
+| Adaptive quantization at 0.8 instead of 0.3 | SSIM 0.001 lower, PSNR 1.3 dB lower |
