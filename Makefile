@@ -14,7 +14,7 @@ build/%.o: src/%.cpp $(wildcard src/*.h)
 # The kernels ship inside the library and compile at run time, so no .metallib has to be found. A string literal has
 # a length limit, hence one per file.
 KERNELS = (echo 'static const char $(1)[] = R"METAL('; echo '\#include <metal_stdlib>'; echo 'using namespace metal;'; for f in $(2); do echo ')METAL" R"METAL('; grep -v '^\#pragma' $$f; done; echo ')METAL";') > $@
-build/h264_kernels.h: src/shared.h src/common.metal src/h264.metal
+build/h264_kernels.h: src/shared.h src/common.metal src/search.metal src/h264.metal
 	mkdir -p build
 	$(call KERNELS,H264_KERNELS,$^)
 build/hevc_kernels.h: src/shared.h src/hevc_common.h src/common.metal src/search.metal src/hevc.metal

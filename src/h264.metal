@@ -4,10 +4,17 @@ constant int DEQUANT[6][3] = {{10,16,13},{11,18,14},{13,20,16},{14,23,18},{16,25
 constant int POS_CLASS[16] = {0,2,0,2, 2,1,2,1, 0,2,0,2, 2,1,2,1};
 constant int ZIGZAG[16] = {0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15};
 constant int MAX_LEVEL = 2000; // keeps CAVLC level_prefix <= 15, as Baseline requires
+constant float INTER_ROUND = 0.25, CHROMA_ROUND = 0.17; // the rounding offsets of quantization
+constant float BITS_ONE = 3.5, BITS_MORE = 4.5, BITS_FAR = 1.0, BITS_BLOCK = 2.0, BITS_GROUP = 2.0; // roughly what the entropy coder needs
+constant float LAMBDA_SQUARES = 0.6, LAMBDA_SUMS = 1.0; // the price of a bit in squared and in absolute differences, at QP 12
+constant float SAME_BLOCK = 2.0; // below these many steps the difference of a 4x4 block is not coded
+constant float STILL_ENOUGH = 1.0; // a mean difference with which no search is started
+constant int SPARE = 5, REACH = 2048; // samples around a block that interpolation may read; the longest vector
+inline float rd_lambda(int qp) { return LAMBDA_SQUARES * exp2(float(qp - 12) / 3); }
 
 // ---- Quantizer per macroblock. ----
 constant uchar CHROMA_QP[52] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39};
-inline FrameParams with_qp(FrameParams p, int qp) { p.qp = qp; p.qpc = CHROMA_QP[qp]; p.lambda = max(1, int(rint(exp2(float(qp - 12) / 6)))); return p; }
+inline FrameParams with_qp(FrameParams p, int qp) { p.qp = qp; p.qpc = CHROMA_QP[qp]; p.lambda = max(1, int(rint(LAMBDA_SUMS * exp2(float(qp - 12) / 6)))); return p; }
 // ---- 4x4 transform. A block is four rows of int4. ----
 inline void forward_pass(thread int4 *m) {
     int4 a = m[0] + m[3], b = m[1] + m[2], c = m[1] - m[2], d = m[0] - m[3];
@@ -23,57 +30,11 @@ inline void inverse4x4(thread int4 *m) {
     transpose4(m); inverse_pass(m); transpose4(m); inverse_pass(m);
     for (int i = 0; i < 4; i++) m[i] = (m[i] + 32) >> 6;
 }
-inline int quantize(int c, int qp, int cls, int round_div) {
-    int bits = 15 + qp / 6, l = int((uint(abs(c)) * uint(QUANT[qp % 6][cls]) + uint((1 << bits) / round_div)) >> bits);
-    l = min(l, MAX_LEVEL); return c < 0 ? -l : l;
-}
 inline int quantize_dc(int c, int qp, int round_div) {
     int bits = 16 + qp / 6, l = int((uint(abs(c)) * uint(QUANT[qp % 6][0]) + uint((1 << bits) / round_div)) >> bits);
     l = min(l, MAX_LEVEL); return c < 0 ? -l : l;
 }
 inline int dequantize(int l, int qp, int cls) { return (l * DEQUANT[qp % 6][cls]) << (qp / 6); }
-
-// Quantizes `m` from zigzag position `first` into `out`; returns sum of |level|, big levels weigh more.
-inline int quantize_block(thread int4 *m, thread short *out, int qp, int first, int round_div) {
-    int cost = 0; if (first) out[0] = 0;
-    for (int k = first; k < 16; k++) {
-        int r = ZIGZAG[k], l = quantize(m[r >> 2][r & 3], qp, POS_CLASS[r], round_div);
-        out[k] = short(l); cost += abs(l) > 1 ? 9 : abs(l);
-    }
-    return cost;
-}
-inline void dequantize_block(thread const short *in, thread int4 *m, int qp, int first) {
-    for (int k = first; k < 16; k++) { int r = ZIGZAG[k]; m[r >> 2][r & 3] = dequantize(in[k], qp, POS_CLASS[r]); }
-}
-
-// ---- Chroma residual, shared by inter and intra. Prediction is already in `rec` form in pred[plane][row]. ----
-// Returns the chroma part of coded_block_pattern (0, 1 = DC, 2 = DC + AC).
-int code_chroma(Pixels src, device uchar *rec, int stride, thread const uchar *pred, device short *coef, int qpc, int round_div) {
-    thread short level[8][16]; int4 dc[2]; int ac_cost = 0, dc_any = 0;
-    for (int pl = 0; pl < 2; pl++) for (int b = 0; b < 4; b++) {
-        int bx = (b & 1) * 4, by = (b >> 1) * 4; int4 m[4];
-        for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
-            m[y][x] = int(src[(by + y) * stride + (bx + x) * 2 + pl]) - int(pred[pl * 64 + (by + y) * 8 + bx + x]);
-        forward4x4(m); dc[pl][b] = m[0][0];
-        ac_cost += quantize_block(m, level[pl * 4 + b], qpc, 1, round_div);
-    }
-    bool ac = ac_cost > 3;
-    for (int pl = 0; pl < 2; pl++) {
-        int4 d = dc[pl], h = int4(d.x + d.y + d.z + d.w, d.x - d.y + d.z - d.w, d.x + d.y - d.z - d.w, d.x - d.y - d.z + d.w), q;
-        for (int i = 0; i < 4; i++) { q[i] = quantize_dc(h[i], qpc, round_div); coef[COEF_CHROMA_DC + pl * 4 + i] = short(q[i]); dc_any |= q[i]; }
-        int4 f = int4(q.x + q.y + q.z + q.w, q.x - q.y + q.z - q.w, q.x + q.y - q.z - q.w, q.x - q.y - q.z + q.w);
-        dc[pl] = ((f * (16 * DEQUANT[qpc % 6][0])) << (qpc / 6)) >> 5;
-    }
-    for (int pl = 0; pl < 2; pl++) for (int b = 0; b < 4; b++) {
-        int bx = (b & 1) * 4, by = (b >> 1) * 4, i = pl * 4 + b; int4 m[4] = {0, 0, 0, 0};
-        if (ac) dequantize_block(level[i], m, qpc, 1);
-        for (int k = 0; k < 16; k++) coef[COEF_CHROMA_AC + i * 16 + k] = ac && k ? level[i][k] : short(0);
-        m[0][0] = dc[pl][b]; inverse4x4(m);
-        for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
-            rec[(by + y) * stride + (bx + x) * 2 + pl] = uchar(clamp(m[y][x] + int(pred[pl * 64 + (by + y) * 8 + bx + x]), 0, 255));
-    }
-    return ac ? 2 : dc_any ? 1 : 0;
-}
 
 // ---- Pass 1 of a P frame: macroblocks that did not change are copied, the rest go to a work list. ----
 kernel void classify(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], Pixels ref [[buffer(2)]], device uchar *rec [[buffer(3)]],
@@ -81,8 +42,8 @@ kernel void classify(constant FrameParams &frame [[buffer(0)]], Pixels src [[buf
                      device const Macroblock *prev [[buffer(8)]], Pixels before [[buffer(12)]], uint2 id [[thread_position_in_grid]]) {
     int st = frame.width, ls = int(id.y) * 16 * st + int(id.x) * 16; int still = still_count(frame, src + ls, before + ls, prev[int(id.y) * frame.mbw + int(id.x)].still_frames);
     FrameParams p = with_qp(frame, adaptive_qp(frame, src + ls, still)); int cs = st * p.height + int(id.y) * 8 * st + int(id.x) * 16;
-    // SAD of a 4x4 block below ~2 quantizer steps cannot produce a nonzero level.
-    int limit = (DEQUANT[p.qp % 6][0] << (p.qp / 6)) >> 3, climit = (DEQUANT[p.qpc % 6][0] << (p.qpc / 6)) >> 3, worst = 0, cworst = 0;
+    // A 4x4 block with a sum of differences below about two quantizer steps cannot produce a nonzero level.
+    int limit = int(SAME_BLOCK * exp2(float(p.qp - 4) / 6)), climit = int(SAME_BLOCK * exp2(float(p.qpc - 4) / 6)), worst = 0, cworst = 0;
     for (int by = 0; by < 16; by += 4) {
         int4 s = 0;
         for (int y = by; y < by + 4; y++) for (int x = 0; x < 16; x += 4) s[x >> 2] += sum4(abs(load4(src + ls + y * st + x) - load4(ref + ls + y * st + x)));
@@ -98,112 +59,76 @@ kernel void classify(constant FrameParams &frame [[buffer(0)]], Pixels src [[buf
     for (int y = 0; y < 16; y++) *(device packed_uint4 *)(rec + ls + y * st) = *(device const packed_uint4 *)(ref + ls + y * st);
     for (int y = 0; y < 8; y++) *(device packed_uint4 *)(rec + cs + y * st) = *(device const packed_uint4 *)(ref + cs + y * st);
 }
-// Sizes the next two passes; a frame without changes skips both.
-kernel void indirect_args(constant FrameParams &p [[buffer(0)]], device const uint *count [[buffer(5)]], device uint *args [[buffer(10)]]) {
-    bool any = *count > 0; args[0] = (*count + 31) / 32; args[1] = 1; args[2] = 1;
-    args[3] = any ? uint(p.width / 4 + 31) / 32 : 0; args[4] = uint(p.height) / 4; args[5] = 1;
-}
+kernel void indirect_args(device const uint *count [[buffer(5)]], device uint *args [[buffer(10)]]) { args[0] = *count; args[1] = 1; args[2] = 1; }
 
-// ---- Luma sub-pixel prediction (8.4.2.2.1), four pixels at a time. ----
-inline int4 tap(int4 a, int4 b, int4 c, int4 d, int4 e, int4 f) { return a - 5 * b + 20 * c + 20 * d - 5 * e + f; }
-inline int4 row_tap(Pixels r) { return tap(load4(r - 2), load4(r - 1), load4(r), load4(r + 1), load4(r + 2), load4(r + 3)); }
-inline int4 half_h(Pixels r) { return clamp((row_tap(r) + 16) >> 5, 0, 255); }
-inline int4 half_v(Pixels r, int st) { return clamp((tap(load4(r - 2*st), load4(r - st), load4(r), load4(r + st), load4(r + 2*st), load4(r + 3*st)) + 16) >> 5, 0, 255); }
-inline int4 half_c(Pixels r, int st) { return clamp((tap(row_tap(r - 2*st), row_tap(r - st), row_tap(r), row_tap(r + st), row_tap(r + 2*st), row_tap(r + 3*st)) + 512) >> 10, 0, 255); }
-inline int4 avg(int4 a, int4 b) { return (a + b + 1) >> 1; }
-// The reference as four planes: full, half-right, half-down, half-both. Computed once per frame, so a
-// search step is two loads instead of up to 36.
-kernel void interpolate(constant FrameParams &p [[buffer(0)]], Pixels ref [[buffer(2)]], device uchar *planes [[buffer(9)]], uint2 id [[thread_position_in_grid]]) {
-    if (int(id.x) >= p.width / 4) return;
-    int st = p.width, o = int(id.y) * st + int(id.x) * 4, n = st * p.height; Pixels r = ref + o;
-    store4(planes + o, load4(r)); // vectors never read half samples this close to an edge, see try_mv
-    if (int(id.x) == 0 || int(id.x) >= st / 4 - 1 || int(id.y) < 2 || int(id.y) >= p.height - 3) {
-        bool wide = int(id.x) > 0 && int(id.x) < st / 4 - 1, tall = int(id.y) >= 2 && int(id.y) < p.height - 3;
-        if (wide) store4(planes + n + o, half_h(r)); 
-        if (tall) store4(planes + 2 * n + o, half_v(r, st));
-        for (int x = 0; x < 4; x++) {
-            int px = int(id.x) * 4 + x; if (px < 2 || px >= st - 3) continue; int c[6], h = 0;
-            for (int j = 0; j < 6; j++) { int y = clamp(int(id.y) + j - 2, 0, p.height - 1) - int(id.y); Pixels q = r + y * st + x; c[j] = q[-2] - 5 * q[-1] + 20 * q[0] + 20 * q[1] - 5 * q[2] + q[3]; }
-            h = clamp((c[2] + 16) >> 5, 0, 255); planes[n + o + x] = uchar(h);
-            planes[3 * n + o + x] = uchar(clamp((c[0] - 5 * c[1] + 20 * c[2] + 20 * c[3] - 5 * c[4] + c[5] + 512) >> 10, 0, 255));
-        }
-        return;
-    }
-    store4(planes + n + o, half_h(r)); store4(planes + 2 * n + o, half_v(r, st)); store4(planes + 3 * n + o, half_c(r, st));
-}
-// Every quarter position is the average of two samples from those planes (Table 8-12): plane, then x and y offset.
+// ---- Pass 2 of a P frame: one listed macroblock for the 32 threads of a SIMD group. ----
+// Luma sub-pixel prediction (8.4.2.2.1): every quarter position is the average of two samples from four grids, the
+// whole samples and the halves to the right, below and both (Table 8-12): grid, then x and y offset.
 constant uchar3 QPEL_A[16] = {{0,0,0},{0,0,0},{1,0,0},{1,0,0},{0,0,0},{1,0,0},{1,0,0},{1,0,0},{2,0,0},{2,0,0},{3,0,0},{3,0,0},{2,0,0},{2,0,0},{3,0,0},{1,0,1}};
 constant uchar3 QPEL_B[16] = {{0,0,0},{1,0,0},{1,0,0},{0,1,0},{2,0,0},{2,0,0},{3,0,0},{2,1,0},{2,0,0},{3,0,0},{3,0,0},{2,1,0},{0,0,1},{1,0,1},{1,0,1},{2,1,0}};
-struct Predictor { Pixels a, b; };
-inline Predictor predictor(Pixels planes, int n, int st, int2 pos, int2 f) {
-    int3 a = int3(QPEL_A[f.y * 4 + f.x]), b = int3(QPEL_B[f.y * 4 + f.x]); int o = pos.y * st + pos.x;
-    return {planes + a.x * n + a.z * st + a.y + o, planes + b.x * n + b.z * st + b.y + o};
-}
-inline int4 predict4(Predictor p, int o) { return avg(load4(p.a + o), load4(p.b + o)); }
-struct Search { Pixels src, planes; int st, w, h, x, y, lambda; int2 pmv, best; int cost; };
-void try_mv(thread Search &s, int2 mv) {
-    int2 i = mv >> 2, f = mv & 3, pos = int2(s.x, s.y) + i;
-    int2 lo = select(int2(0), int2(2), f != 0), hi = int2(s.w, s.h) - 16 - select(int2(0), int2(3), f != 0);
-    if (any(pos < lo) || any(pos > hi)) return;
-    int c = s.lambda * mv_bits(mv - s.pmv); Predictor r = predictor(s.planes, s.w * s.h, s.st, pos, f);
-    for (int y = 0; y < 16 && c < s.cost; y++) for (int x = 0; x < 16; x += 4) c += sum4(abs(load4(s.src + y * s.st + x) - predict4(r, y * s.st + x)));
-    if (c < s.cost) { s.cost = c; s.best = mv; }
-}
-
-// ---- Pass 2 of a P frame: motion search, residual and reconstruction of the listed macroblocks. ----
+constant int GRID = 20, GRID_ROWS = 19; // a grid covers the block and the samples around it that the nine vectors compared can touch
+inline float taps(float a, float b, float c, float d, float e, float f) { return a - 5 * b + 20 * c + 20 * d - 5 * e + f; }
+inline float4 taps(float4 a, float4 b, float4 c, float4 d, float4 e, float4 f) { return a - 5 * b + 20 * c + 20 * d - 5 * e + f; }
+inline float level_bits(float l, int k) { return (l == 1 ? BITS_ONE : BITS_MORE + 2 * log2(l)) + BITS_FAR * float(k) / 8; }
 kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], Pixels ref [[buffer(2)]], device uchar *rec [[buffer(3)]],
-                         device Macroblock *mbs [[buffer(4)]], device const uint *count [[buffer(5)]], device const uint *list [[buffer(6)]],
-                         device short *coefs [[buffer(7)]], device const Macroblock *prev [[buffer(8)]], Pixels planes [[buffer(9)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= *count) return;
-    int mb = int(list[tid]); FrameParams p = with_qp(frame, mbs[mb].qp); int mx = mb % p.mbw, my = mb / p.mbw, st = p.width, ls = my * 16 * st + mx * 16, uv = st * p.height, cs = uv + my * 8 * st + mx * 16;
-    Search s = {src + ls, planes, st, p.width, p.height, mx * 16, my * 16, p.lambda, int2(0), int2(0), INT_MAX};
-    s.pmv = int2(prev[mb].mvx, prev[mb].mvy);
-    try_mv(s, int2(0));
-    if (s.cost > 256 + p.lambda * 8) {
-        try_mv(s, s.pmv);
-        if (mx > 0) try_mv(s, int2(prev[mb - 1].mvx, prev[mb - 1].mvy));
-        if (mx < p.mbw - 1) try_mv(s, int2(prev[mb + 1].mvx, prev[mb + 1].mvy));
-        if (my > 0) try_mv(s, int2(prev[mb - p.mbw].mvx, prev[mb - p.mbw].mvy));
-        if (my < p.mbh - 1) try_mv(s, int2(prev[mb + p.mbw].mvx, prev[mb + p.mbw].mvy));
-        s.best &= ~3; s.cost = INT_MAX; try_mv(s, s.best);
-        for (int step = 32; step >= 4;) {
-            int2 c = s.best;
-            try_mv(s, c + int2(step, 0)); try_mv(s, c - int2(step, 0)); try_mv(s, c + int2(0, step)); try_mv(s, c - int2(0, step));
-            if (all(c == s.best)) step >>= 1;
+                         device Macroblock *mbs [[buffer(4)]], device const uint *list [[buffer(6)]],
+                         device short *coefs [[buffer(7)]], device const Macroblock *prev [[buffer(8)]], uint item [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                         threadgroup float *grids [[threadgroup(0)]], threadgroup float *across [[threadgroup(1)]], threadgroup uchar *pred [[threadgroup(2)]]) {
+    int mb = int(list[item]); FrameParams p = with_qp(frame, mbs[mb].qp); int mx = mb % p.mbw, my = mb / p.mbw, st = p.width, ls = my * 16 * st + mx * 16, uv = st * p.height, cs = uv + my * 8 * st + mx * 16;
+    int px = int(t & 1) * 8, py = int(t >> 1);
+    Search s = {ref, load4(src + ls + py * st + px), load4(src + ls + py * st + px + 4), st, p.width, p.height, mx * 16, my * 16, px, py, p.lambda, REACH, int2(prev[mb].mvx, prev[mb].mvy), int2(0), INT_MAX};
+    int2 mv, part; bool moving = search_whole(s, prev, mb, mx, my, p, STILL_ENOUGH, SPARE, mv, part); float4 a, b;
+    if (moving) {
+        // The four grids start one sample up and left of the first vector's whole part; `across` holds the sums of horizontal taps from two rows above.
+        int2 centre = mv + part, corner = (centre - 1) >> 2; Pixels o = ref + (my * 16 + corner.y) * st + mx * 16 + corner.x;
+        for (int i = int(t); i < (GRID_ROWS + 5) * 5; i += 32) { int y = i / 5 - 2, x = i % 5 * 4; Pixels r = o + y * st + x; float4 v = taps(float4(load4(r - 2)), float4(load4(r - 1)), float4(load4(r)), float4(load4(r + 1)), float4(load4(r + 2)), float4(load4(r + 3))); for (int k = 0; k < 4; k++) across[(y + 2) * GRID + x + k] = v[k]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(t); i < GRID_ROWS * 5; i += 32) {
+            int y = i / 5, x = i % 5 * 4, at = y * GRID + x; Pixels r = o + y * st + x; float4 rows[6]; for (int k = 0; k < 6; k++) { threadgroup float *q = across + (y + k) * GRID + x; rows[k] = float4(q[0], q[1], q[2], q[3]); }
+            float4 g = float4(load4(r)), h = clamp(floor((rows[2] + 16) / 32), 0.0f, 255.0f), v = clamp(floor((taps(float4(load4(r - 2 * st)), float4(load4(r - st)), g, float4(load4(r + st)), float4(load4(r + 2 * st)), float4(load4(r + 3 * st))) + 16) / 32), 0.0f, 255.0f), c = clamp(floor((taps(rows[0], rows[1], rows[2], rows[3], rows[4], rows[5]) + 512) / 1024), 0.0f, 255.0f);
+            for (int k = 0; k < 4; k++) { grids[at + k] = g[k]; grids[GRID * GRID_ROWS + at + k] = h[k]; grids[2 * GRID * GRID_ROWS + at + k] = v[k]; grids[3 * GRID * GRID_ROWS + at + k] = c[k]; }
         }
-        for (int step = 2; step >= 1; step--) {
-            int2 c = s.best;
-            for (int dy = -step; dy <= step; dy += step) for (int dx = -step; dx <= step; dx += step) if (dx || dy) try_mv(s, c + int2(dx, dy));
+        threadgroup_barrier(mem_flags::mem_threadgroup); float lowest = INFINITY; int2 best = centre;
+        for (int i = 0; i < 9; i++) {
+            int2 w = centre + int2(i % 3 - 1, i / 3 - 1), whole = (w >> 2) - corner, f = w & 3; int3 qa = int3(QPEL_A[f.y * 4 + f.x]), qb = int3(QPEL_B[f.y * 4 + f.x]); int base = (whole.y + py) * GRID + whole.x + px;
+            threadgroup float *ra = grids + (qa.x * GRID_ROWS + qa.z) * GRID + qa.y + base, *rb = grids + (qb.x * GRID_ROWS + qb.z) * GRID + qb.y + base; float4 u, v; for (int k = 0; k < 4; k++) { u[k] = floor((ra[k] + rb[k] + 1) / 2); v[k] = floor((ra[k + 4] + rb[k + 4] + 1) / 2); }
+            float cost = simd_sum(dot(abs(u - float4(s.a)), float4(1)) + dot(abs(v - float4(s.b)), float4(1))) + float(p.lambda * mv_bits(w - s.pmv)); if (cost < lowest) { lowest = cost; best = w; a = u; b = v; }
         }
+        mv = best;
+    } else { Pixels r = ref + (my * 16 + (mv.y >> 2) + py) * st + mx * 16 + (mv.x >> 2) + px; a = float4(load4(r)); b = float4(load4(r + 4)); }
+    for (int i = 0; i < 4; i++) { pred[py * 16 + px + i] = uchar(a[i]); pred[py * 16 + px + 4 + i] = uchar(b[i]); }
+    // Chroma, both planes side by side below the luma: Cb in columns 0-7 (8.4.2.2.2).
+    int2 ci = mv >> 3, cf = mv & 7, cmax = int2(p.width, p.height) / 2 - 1;
+    { int2 at = int2(mx, my) * 8 + ci + int2(int(t & 1) * 4, int(t >> 1 & 7)); if (t < 16) for (int x = 0; x < 4; x++) {
+        int2 q = clamp(at + int2(x, 0), int2(0), cmax), r = clamp(at + int2(x + 1, 1), int2(0), cmax); for (int pl = 0; pl < 2; pl++)
+            pred[(16 + int(t >> 1)) * 16 + pl * 8 + int(t & 1) * 4 + x] = uchar(((8 - cf.x) * (8 - cf.y) * int(ref[uv + q.y * st + q.x * 2 + pl]) + cf.x * (8 - cf.y) * int(ref[uv + q.y * st + r.x * 2 + pl]) + (8 - cf.x) * cf.y * int(ref[uv + r.y * st + q.x * 2 + pl]) + cf.x * cf.y * int(ref[uv + r.y * st + r.x * 2 + pl]) + 32) >> 6); } }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // From here every thread has a 4x4 block: 0-15 luma in the order of 6.4.3, so that a quad group is an 8x8 block, 16-23 chroma.
+    bool on = t < 24, luma = t < 16; int bx = luma ? int(t & 1) + int(t >> 2 & 1) * 2 : int(t & 1), by = luma ? int(t >> 1 & 1) + int(t >> 3) * 2 : int(t >> 1 & 1), plane = luma ? 0 : int(t - 16) >> 2, inc = luma ? 1 : 2, qp = luma ? p.qp : p.qpc;
+    int at = luma ? ls + by * 4 * st + bx * 4 : cs + by * 4 * st + bx * 8 + plane, from = luma ? by * 64 + bx * 4 : (16 + by * 4) * 16 + plane * 8 + bx * 4; int4 m[4], base[4];
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { int v = on ? int(pred[from + y * 16 + x]) : 0; base[y][x] = v; m[y][x] = on ? int(src[at + y * st + x * inc]) - v : 0; }
+    forward4x4(m); int dc = m[0][0]; short level[16]; float won = 0, paid = 0, lambda = rd_lambda(qp); int first = luma ? 0 : 1; level[0] = 0; int bits = 15 + qp / 6; uint offset = uint(float(1 << bits) * (luma ? INTER_ROUND : CHROMA_ROUND));
+    for (int k = first; k < 16; k++) {
+        int r = ZIGZAG[k], cls = POS_CLASS[r], c = m[r >> 2][r & 3], l = min(int((uint(abs(c)) * uint(QUANT[qp % 6][cls]) + offset) >> bits), MAX_LEVEL); level[k] = short(c < 0 ? -l : l);
+        if (l) { float norm = cls == 0 ? 1.0f / 16 : cls == 1 ? 1.0f / 100 : 1.0f / 40, step = float(1 << bits) / float(QUANT[qp % 6][cls]), full = float(abs(c)), d = full - float(l) * step; won += (full * full - d * d) * norm; paid += level_bits(float(l), k); } // norm: the squares of an orthonormal transform
     }
-    int2 mv = s.best, i = mv >> 2, f = mv & 3; Predictor r = predictor(planes, uv, st, int2(mx, my) * 16 + i, f); device short *coef = coefs + mb * COEF_PER_MB;
-    Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, 0, 0, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}};
-    for (int q = 0; q < 4; q++) {
-        thread short level[4][16]; int4 pred[4][4]; int cost = 0, qx = (q & 1) * 8, qy = (q >> 1) * 8;
-        for (int b = 0; b < 4; b++) {
-            int bx = qx + (b & 1) * 4, by = qy + (b >> 1) * 4; int4 m[4];
-            for (int y = 0; y < 4; y++) { pred[b][y] = predict4(r, (by + y) * st + bx); m[y] = load4(src + ls + (by + y) * st + bx) - pred[b][y]; }
-            forward4x4(m); cost += quantize_block(m, level[b], p.qp, 0, 4);
-        }
-        bool coded = cost > 2; if (coded) out.cbp |= 1 << q;
-        for (int b = 0; b < 4; b++) {
-            int bx = qx + (b & 1) * 4, by = qy + (b >> 1) * 4, any = 0; int4 m[4] = {0, 0, 0, 0};
-            if (coded) {
-                for (int k = 0; k < 16; k++) { coef[(by + bx / 4) * 16 + k] = level[b][k]; any |= level[b][k]; }
-                if (any) { out.nonzero |= 1u << (by + bx / 4); dequantize_block(level[b], m, p.qp, 0); inverse4x4(m); }
-            }
-            for (int y = 0; y < 4; y++) store4(rec + ls + (by + y) * st + bx, pred[b][y] + m[y]);
-        }
+    if (paid > 0 && won < lambda * (paid + BITS_BLOCK)) { won = 0; paid = 0; for (int k = first; k < 16; k++) level[k] = 0; }
+    bool mine = paid > 0, group; float gw = quad_sum(won), gb = quad_sum(paid + (mine ? BITS_BLOCK : 0));
+    if (luma) group = gw > lambda * (gb + BITS_GROUP); else { float w = simd_sum(on && !luma ? won : 0), q = simd_sum(on && !luma ? paid + (mine ? BITS_BLOCK : 0) : 0); group = w > lambda * (q + BITS_GROUP); } // luma stays by 8x8 blocks, chroma all together (coded_block_pattern)
+    if (!group) mine = false; device short *coef = coefs + mb * COEF_PER_MB; int4 r[4] = {0, 0, 0, 0};
+    if (on && group) { int o = luma ? (by * 4 + bx) * 16 : COEF_CHROMA_AC + (int(t) - 16) * 16; for (int k = 0; k < 16; k++) coef[o + k] = k < first ? short(0) : level[k]; }
+    if (mine) for (int k = first; k < 16; k++) { int q = ZIGZAG[k]; r[q >> 2][q & 3] = dequantize(level[k], qp, POS_CLASS[q]); }
+    // The four averages of a chroma plane are a quad group too (8.5.11).
+    int any = 0; if (!luma) {
+        int4 d; for (int k = 0; k < 4; k++) d[k] = quad_shuffle(dc, ushort(k)); int4 h = int4(d.x + d.y + d.z + d.w, d.x - d.y + d.z - d.w, d.x + d.y - d.z - d.w, d.x - d.y - d.z + d.w), q; int n = int(t & 3);
+        for (int k = 0; k < 4; k++) q[k] = quantize_dc(h[k], qp, 6); any = q.x | q.y | q.z | q.w; if (on) coef[COEF_CHROMA_DC + plane * 4 + n] = short(q[n]);
+        int4 f = int4(q.x + q.y + q.z + q.w, q.x - q.y + q.z - q.w, q.x + q.y - q.z - q.w, q.x - q.y - q.z + q.w); r[0][0] = ((f[n] * (16 * DEQUANT[qp % 6][0])) << (qp / 6)) >> 5;
     }
-    thread uchar cp[128]; int2 ci = mv >> 3, cf = mv & 7, cmax = int2(p.width, p.height) / 2 - 1;
-    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
-        int2 a = clamp(int2(mx, my) * 8 + ci + int2(x, y), int2(0), cmax), b = clamp(int2(mx, my) * 8 + ci + int2(x, y) + 1, int2(0), cmax);
-        for (int pl = 0; pl < 2; pl++)
-            cp[pl * 64 + y * 8 + x] = uchar(((8 - cf.x) * (8 - cf.y) * int(ref[uv + a.y * st + a.x * 2 + pl]) + cf.x * (8 - cf.y) * int(ref[uv + a.y * st + b.x * 2 + pl]) +
-                (8 - cf.x) * cf.y * int(ref[uv + b.y * st + a.x * 2 + pl]) + cf.x * cf.y * int(ref[uv + b.y * st + b.x * 2 + pl]) + 32) >> 6);
-    }
-    out.cbp |= uchar(code_chroma(src + cs, rec + cs, st, cp, coef, p.qpc, 6) << 4);
-    mbs[mb] = out;
+    if (mine || !luma) inverse4x4(r);
+    if (on) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) rec[at + y * st + x * inc] = uchar(clamp(base[y][x] + r[y][x], 0, 255));
+    uint coded = simd_or(luma && mine ? 1u << (by * 4 + bx) : 0u), groups = simd_or(luma && group ? 1u << (t >> 2) : 0u), chroma = simd_or(on && !luma ? (group ? 2u : 0u) | (any ? 1u : 0u) : 0u);
+    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, uchar(groups | (chroma & 2 ? 2u : chroma) << 4), coded, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}}; mbs[mb] = out; }
 }
 
 // ---- Intra 4x4 (8.3.1.2). `e` holds the neighbours in one line: left bottom-up, corner, top left to right:

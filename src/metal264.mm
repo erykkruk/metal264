@@ -60,7 +60,7 @@ struct RateControl {
 
 // The device and the compiled kernels of one codec, shared by every encoder in the process.
 struct Context {
-    id<MTLDevice> dev = nil; id<MTLComputePipelineState> classify, args, interpolate, inter, choose_intra, prepare_intra, filter_vertical, filter_horizontal, stage_nv12, stage_bgra; std::string error;
+    id<MTLDevice> dev = nil; id<MTLComputePipelineState> classify, args, inter, choose_intra, prepare_intra, filter_vertical, filter_horizontal, stage_nv12, stage_bgra; std::string error;
     explicit Context(m264_codec codec) {
         dev = MTLCreateSystemDefaultDevice(); if (!dev) { error = "no Metal device"; return; }
         NSError *err = nil; id<MTLLibrary> lib = [dev newLibraryWithSource:codec == M264_HEVC ? @(HEVC_KERNELS) : codec == M264_VP8 ? @(VP8_KERNELS) : @(H264_KERNELS) options:[MTLCompileOptions new] error:&err]; if (!lib) { error = err.localizedDescription.UTF8String; return; }
@@ -68,7 +68,6 @@ struct Context {
             NSError *e = nil; id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
             if (!p) error = e.localizedDescription.UTF8String; return p; };
         classify = pipe(@"classify"); args = pipe(@"indirect_args"); inter = pipe(@"encode_inter"); choose_intra = pipe(@"choose_intra"); prepare_intra = pipe(@"prepare_intra"); stage_nv12 = pipe(@"stage_nv12"); stage_bgra = pipe(@"stage_bgra");
-        if (codec == M264_H264) interpolate = pipe(@"interpolate");
         if (codec == M264_HEVC) { filter_vertical = pipe(@"filter_vertical"); filter_horizontal = pipe(@"filter_horizontal"); }
     }
 };
@@ -80,7 +79,7 @@ const Context &context(m264_codec codec) {
 }
 struct m264_encoder {
     m264_config cfg; int mbw, mbh, w, h, cur = 0, frame_num = 0, idr_id = 0; int64_t frames = 0;
-    id<MTLCommandQueue> queue; id<MTLBuffer> source[2], rec[2], mbs[2], coefs, count, list, indirect, planes, choice; std::unique_ptr<Cavlc> cavlc; std::unique_ptr<Hevc> hevc; std::vector<HevcIntra> intra; std::unique_ptr<Vp8> vp8; std::vector<Vp8Intra> vp8_intra; RateControl rc; int map_age = 0; bool update_map = false;
+    id<MTLCommandQueue> queue; id<MTLBuffer> source[2], rec[2], mbs[2], coefs, count, list, indirect, choice; std::unique_ptr<Cavlc> cavlc; std::unique_ptr<Hevc> hevc; std::vector<HevcIntra> intra; std::unique_ptr<Vp8> vp8; std::vector<Vp8Intra> vp8_intra; RateControl rc; int map_age = 0; bool update_map = false;
     id<MTLCommandBuffer> pending = nil, filtering = nil; bool idr = false; int qp = 0;
 };
 void m264_default_config(m264_config *c) { *c = {M264_H264, 1920, 1080, 30, 4500, 0, 1, 0, DEFAULT_AQ, DEFAULT_STILL, 0}; }
@@ -98,7 +97,7 @@ m264_encoder *m264_create(const m264_config *cfg, char *error, size_t error_size
         size_t luma = size_t(e->w) * size_t(e->h), pic = luma * 3 / 2, n = size_t(e->mbw * e->mbh); bool ok = true; e->queue = [g.dev newCommandQueue];
         auto buf = [&](size_t size, MTLResourceOptions mode) { id<MTLBuffer> b = [g.dev newBufferWithLength:size + 16 options:mode] /* vector loads may look past the end */; ok = ok && b; return b; };
         for (auto &s : e->source) s = buf(pic, MTLResourceStorageModeShared); e->coefs = buf(n * COEF_PER_MB * 2, MTLResourceStorageModeShared); e->count = buf(4, MTLResourceStorageModeShared);
-        e->list = buf(n * 4, MTLResourceStorageModePrivate); e->indirect = buf(24, MTLResourceStorageModePrivate); e->planes = buf(cfg->codec == M264_H264 ? luma * 4 : 4, MTLResourceStorageModePrivate); e->choice = buf(n * 4 * (cfg->codec == M264_HEVC ? CHOICES_PER_CTB : cfg->codec == M264_VP8 ? VP8_CHOICES : 16), MTLResourceStorageModeShared);
+        e->list = buf(n * 4, MTLResourceStorageModePrivate); e->indirect = buf(24, MTLResourceStorageModePrivate); e->choice = buf(n * 4 * (cfg->codec == M264_HEVC ? CHOICES_PER_CTB : cfg->codec == M264_VP8 ? VP8_CHOICES : 16), MTLResourceStorageModeShared);
         for (int i = 0; i < 2; i++) { e->rec[i] = buf(pic, MTLResourceStorageModeShared); e->mbs[i] = buf(n * sizeof(Macroblock), MTLResourceStorageModeShared); }
         if (!ok || !e->queue) return fail("out of memory");
         if (cfg->codec == M264_HEVC) { e->hevc = std::make_unique<Hevc>(Hevc::Stream{cfg->width, cfg->height, cfg->fps, e->mbw, e->mbh, cfg->deblock != 0}); e->intra.resize(n); }
@@ -125,8 +124,8 @@ static FrameParams frame_params(const m264_encoder *e) { return {e->w, e->h, e->
 // One serial encoder: every dispatch sees the results of the one before.
 static void encode_picture(m264_encoder *e, id<MTLComputeCommandEncoder> c) {
     const Context &g = context(e->cfg.codec); int ref = e->cur, cur = e->cur ^ 1; FrameParams p = frame_params(e); *(uint32_t *)e->count.contents = 0;
-    id<MTLBuffer> bind[] = {e->source[cur], e->rec[ref], e->rec[cur], e->mbs[cur], e->count, e->list, e->coefs, e->mbs[ref], e->planes, e->indirect, e->choice, e->source[ref]};
-    for (int i = 0; i < 12; i++) [c setBuffer:bind[i] offset:0 atIndex:NSUInteger(i + 1)];
+    id<MTLBuffer> bind[] = {e->source[cur], e->rec[ref], e->rec[cur], e->mbs[cur], e->count, e->list, e->coefs, e->mbs[ref], nil, e->indirect, e->choice, e->source[ref]};
+    for (int i = 0; i < 12; i++) if (bind[i]) [c setBuffer:bind[i] offset:0 atIndex:NSUInteger(i + 1)];
     [c setBytes:&p length:sizeof p atIndex:0]; MTLSize group = MTLSizeMake(32, 1, 1), one = MTLSizeMake(1, 1, 1);
     if (e->idr) {
         NSUInteger blocks = e->hevc ? 1 : 4; // threads per macroblock, each way
@@ -136,7 +135,7 @@ static void encode_picture(m264_encoder *e, id<MTLComputeCommandEncoder> c) {
     }
     [c setComputePipelineState:g.classify]; [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
     [c setComputePipelineState:g.args]; [c dispatchThreads:one threadsPerThreadgroup:one];
-    if (g.interpolate) { [c setComputePipelineState:g.interpolate]; [c dispatchThreadgroupsWithIndirectBuffer:e->indirect indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)]; }
+    if (e->cavlc) for (NSUInteger i = 0; i < 3; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){20 * 19 * 4 * 4, 20 * 24 * 4, 384}[i] atIndex:i];
     if (e->vp8) for (NSUInteger i = 0; i < 3; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){23 * 16 * 3 * 4, 384, 64}[i] atIndex:i];
     if (e->hevc) for (NSUInteger i = 0; i < 5; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){25 * 16 * 3 * 4, 1024, 1024, 2048, 1024}[i] atIndex:i];
     [c setComputePipelineState:g.inter]; [c dispatchThreadgroupsWithIndirectBuffer:e->indirect indirectBufferOffset:0 threadsPerThreadgroup:group];
