@@ -1,10 +1,12 @@
-// HEVC kernels, written from ITU-T H.265. One 16x16 CTB is one coding unit with one motion vector and one 16x16
-// or four 8x8 transforms. SPDX-License-Identifier: MIT
-// How Macroblock is used here: mode = transform split, nonzero = coded 4x4 luma blocks, modes[0] = coded chroma
+// HEVC kernels, written from ITU-T H.265. A 16x16 CTB is one coding unit or four, each with its own motion vector, and
+// its residual is a tree of 16x16, 8x8 and 4x4 transforms. SPDX-License-Identifier: MIT
+// How Macroblock is used here: mode = 1 when there are edges inside (split transforms or units) + 2 when there are four
+// units, chroma_mode = which 8x8 blocks have 4x4 transforms, parts = the vectors of four units, nonzero = coded 4x4 luma blocks, modes[0] = coded chroma
 // quadrants (Cb in bits 0-3, Cr in 4-7), modes[1] = the QP of every 8x8 block, filled in by the CPU.
 constant float INTER_ROUND = 0.3; // the rounding offset of quantization
 // What the entropy coder needs, roughly, for the choices between coding and dropping.
-constant float BITS_ONE = 3.2, BITS_MORE = 3.5, BITS_FAR = 2.0, BITS_GROUP = 4.3, BITS_BLOCK = 6.7, BITS_SPLIT = 3.0;
+constant float BITS_ONE = 3.2, BITS_MORE = 3.5, BITS_FAR = 2.0, BITS_GROUP = 4.3, BITS_BLOCK = 6.7, BITS_SPLIT = 3.0, BITS_SMALL = 3.0, BITS_BLOCK_4 = 3.0, BITS_UNITS = 10.0;
+constant float PARTS_FROM = 1.0; // a mean difference from which quarter blocks are tried
 constant float LAMBDA_SQUARES = 0.8, LAMBDA_SUMS = 1.4; // the price of a bit in squared and in absolute differences, at QP 12
 constant float SAME_BLOCK = 2.9, SAME_LOW = 19.0, SAME_LOW_CHROMA = 10.0; // below these many steps a difference is not coded
 constant float STILL_ENOUGH = 1.8; // a mean difference with which no search is started
@@ -100,6 +102,9 @@ template <int N> void code_area(Work res, Work tmp, Levels level, Work back, int
     // Every block spans N lines of threads; collect its totals.
     float4 g4 = 0, b4 = 0; int block = by / N * across + bx / N; if (N > 4) { for (int b = 0; b < 4; b++) { g4[b] = simd_sum(on && block == b ? gained : 0); b4[b] = simd_sum(on && block == b ? bits : 0); } }
     uint mine = on && any ? 1u << block : 0; coded = simd_or(mine);
+    if (N == 4) { // a block is a quad group here; the costs are summed for the left and the right half
+        bool use = quad_sum(gained) > lambda * (quad_sum(bits) + BITS_BLOCK_4); float own = use && any ? lambda * (bits + BITS_BLOCK_4) - gained : 0; coded = simd_or(use ? mine : 0u); cost = float4(simd_sum(on && bx < 8 ? own : 0), simd_sum(on && bx >= 8 ? own : 0), 0, 0);
+    }
     if (N > 4) for (int b = 0; b < 4; b++) { bool use = (coded >> b & 1) && g4[b] > lambda * (b4[b] + BITS_BLOCK); if (!use) coded &= ~(1u << b); cost[b] = use ? lambda * (b4[b] + BITS_BLOCK) - g4[b] : 0; } // relative to dropping it
     bool live = on && (coded >> block & 1);
     for (int i = 0; i < N; i++) { float l = live ? q[i] : 0; if (on) level[(by + i) * 16 + bx + k] = short(l); float d = l * float(HEVC_DEQUANT[qp % 6] << (qp / 6)); x[i] = clamp(floor((d + float(1 << (log2n - 1) >> 1)) / float(1 << (log2n - 1))), -32768.0f, 32767.0f); }
@@ -118,47 +123,66 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
     int mb = int(list[item]); FrameParams p = with_qp(frame, mbs[mb].qp); int mx = mb % p.mbw, my = mb / p.mbw, st = p.width, ls = my * 16 * st + mx * 16, uv = st * p.height, cs = uv + my * 8 * st + mx * 16;
     int px = int(t & 1) * 8, py = int(t >> 1); // the eight pixels of this thread
     Search s = {ref, load4(src + ls + py * st + px), load4(src + ls + py * st + px + 4), st, p.width, p.height, mx * 16, my * 16, px, py, p.lambda, REACH, int2(prev[mb].mvx, prev[mb].mvy), int2(0), INT_MAX};
-    int2 mv = 0, part = 0; bool moving = search_whole(s, prev, mb, mx, my, p, STILL_ENOUGH, SPARE, mv, part);
+    int2 mv = 0, part = 0; bool moving = search_whole(s, prev, mb, mx, my, p, STILL_ENOUGH, SPARE, mv, part); float4 a = 0, b = 0; float lowest = float(s.cost);
     // The horizontal half of the interpolation for three neighbouring vectors, one row more on each side than one needs.
-    int2 centre = mv + part; const int ROWS = 25; int top = my * 16 + (centre.y >> 2) - 4; int columns = moving ? 3 : 1; // rows[c][y][x]
-    for (int i = int(t); i < ROWS * 4; i += 32) for (int c = 0; c < columns; c++) {
-        int vx = centre.x + (moving ? c - 1 : 0), y = i / 4, x = (i & 3) * 4, f = vx & 3; float4 v = 0;
-        if (moving) { Pixels r = ref + (top + y) * st + mx * 16 + (vx >> 2) + x; if (f == 0) v = 64 * float4(load4(r)); else for (int k = 0; k < 8; k++) v += TAPS[f][k] * float4(load4(r + k - 3)); }
-        else if (y >= 4 && y < 20) v = 64 * float4(load4(ref + (top + y) * st + mx * 16 + (vx >> 2) + x)); // a whole vector next to the picture edge or no motion at all
-        for (int k = 0; k < 4; k++) rows[(c * ROWS + y) * 16 + x + k] = v[k];
+    if (moving) {
+        int2 centre = mv + part; const int ROWS = 25; int top = my * 16 + (centre.y >> 2) - 4; // rows[column][y][x]
+        for (int i = int(t); i < ROWS * 4; i += 32) for (int c = 0; c < 3; c++) {
+            int vx = centre.x + c - 1, y = i / 4, x = (i & 3) * 4, f = vx & 3; float4 v = 0; Pixels r = ref + (top + y) * st + mx * 16 + (vx >> 2) + x; if (f == 0) v = 64 * float4(load4(r)); else for (int k = 0; k < 8; k++) v += TAPS[f][k] * float4(load4(r + k - 3));
+            for (int k = 0; k < 4; k++) rows[(c * ROWS + y) * 16 + x + k] = v[k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); lowest = INFINITY;
+        for (int i = 0; i < 9; i++) {
+            int c = i % 3, vy = centre.y + i / 3 - 1, f = vy & 3, at = (c * ROWS + (vy >> 2) - (centre.y >> 2) + 1 + py) * 16 + px; float4 u = 0, v = 0; // rows y - 3 to y + 4
+            for (int k = 0; k < 8; k++) { float w = TAPS[f][k]; threadgroup float *r = rows + at + k * 16; u += w * float4(r[0], r[1], r[2], r[3]); v += w * float4(r[4], r[5], r[6], r[7]); }
+            u = clamp(floor((floor(u / 64) + 32) / 64), 0.0f, 255.0f); v = clamp(floor((floor(v / 64) + 32) / 64), 0.0f, 255.0f);
+            int2 w = int2(centre.x + c - 1, vy); float cost = simd_sum(dot(abs(u - float4(s.a)), float4(1)) + dot(abs(v - float4(s.b)), float4(1))) + float(p.lambda * mv_bits(w - s.pmv));
+            if (cost < lowest) { lowest = cost; mv = w; a = u; b = v; }
+        }
+    } else { Pixels r = ref + (my * 16 + (mv.y >> 2) + py) * st + mx * 16 + (mv.x >> 2) + px; a = float4(load4(r)); b = float4(load4(r + 4)); }
+    // The same for the four quarters, eight threads each: rows[quarter][column][y][x].
+    int2 mvs[4] = {mv, mv, mv, mv}; bool units = false; int quarter = quarter_of(t);
+    if (lowest > 256 * PARTS_FROM + float(p.lambda * 8)) {
+        int2 at4 = int2(mx * 16 + (quarter & 1) * 8, my * 16 + (quarter >> 1) * 8), own; bool fraction; int2 guess = search_parts(s, quarter, prev, mb, mx, my, p, mv, SPARE, own, fraction), centre = own + guess; const int ROWS = 17; int lane = int(t >> 1 & 7), top = at4.y + (centre.y >> 2) - 4;
+        for (int i = lane; i < ROWS * 2; i += 8) for (int c = 0; c < 3; c++) {
+            int vx = centre.x + c - 1, y = i / 2, x = (i & 1) * 4, f = vx & 3; float4 v = 0; if (!fraction && (c != 1 || y < 4 || y > 11)) continue;
+            Pixels r = ref + (top + y) * st + at4.x + (vx >> 2) + x; if (f == 0) v = 64 * float4(load4(r)); else for (int k = 0; k < 8; k++) v += TAPS[f][k] * float4(load4(r + k - 3));
+            for (int k = 0; k < 4; k++) rows[((quarter * 3 + c) * ROWS + y) * 8 + x + k] = v[k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); float4 pa = 0, pb = 0; int2 best = own; float least = INFINITY;
+        for (int i = 0; i < 9; i++) {
+            int c = i % 3, vy = centre.y + i / 3 - 1, f = vy & 3, at = ((quarter * 3 + c) * ROWS + (vy >> 2) - (centre.y >> 2) + 1 + lane) * 8; float4 u = 0, v = 0; bool valid = fraction || i == 4;
+            if (valid) for (int k = 0; k < 8; k++) { float w = TAPS[f][k]; if (w == 0) continue; threadgroup float *r = rows + at + k * 8; u += w * float4(r[0], r[1], r[2], r[3]); v += w * float4(r[4], r[5], r[6], r[7]); }
+            u = clamp(floor((floor(u / 64) + 32) / 64), 0.0f, 255.0f); v = clamp(floor((floor(v / 64) + 32) / 64), 0.0f, 255.0f);
+            int2 w = int2(centre.x + c - 1, vy); float cost = quarter_sum(dot(abs(u - float4(s.a)), float4(1)) + dot(abs(v - float4(s.b)), float4(1)), quarter) + float(p.lambda * part_bits(w, mv));
+            if (valid && cost < least) { least = cost; best = w; pa = u; pb = v; }
+        }
+        units = simd_sum(lane == 0 ? least : 0) + float(p.lambda) * BITS_UNITS < lowest; if (units) { a = pa; b = pb; for (int k = 0; k < 4; k++) mvs[k] = of_quarter(best, k); }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 a = 0, b = 0; int2 best = centre; float lowest = INFINITY;
-    for (int i = 0; i < (moving ? 9 : 1); i++) {
-        int c = moving ? i % 3 : 0, vy = centre.y + (moving ? i / 3 - 1 : 0), f = vy & 3, at = (c * ROWS + (vy >> 2) - (centre.y >> 2) + 1 + py) * 16 + px; float4 u = 0, v = 0; // rows y - 3 to y + 4
-        for (int k = 0; k < 8; k++) { if (!moving && k != 3) continue; float w = TAPS[f][k]; threadgroup float *r = rows + at + k * 16; u += w * float4(r[0], r[1], r[2], r[3]); v += w * float4(r[4], r[5], r[6], r[7]); }
-        u = clamp(floor((floor(u / 64) + 32) / 64), 0.0f, 255.0f); v = clamp(floor((floor(v / 64) + 32) / 64), 0.0f, 255.0f);
-        if (!moving) { a = u; b = v; break; }
-        int2 w = int2(centre.x + c - 1, vy); float cost = simd_sum(dot(abs(u - float4(s.a)), float4(1)) + dot(abs(v - float4(s.b)), float4(1))) + float(p.lambda * mv_bits(w - s.pmv));
-        if (cost < lowest) { lowest = cost; best = w; a = u; b = v; }
-    }
-    mv = moving ? best : mv; float lambda = rd_lambda(p.qp); Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, 0, 0, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}};
+    float lambda = rd_lambda(p.qp); Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, 0, 0, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}, {{0, 0}, {0, 0}, {0, 0}, {0, 0}}}; for (int k = 0; k < 4; k++) { out.parts[k][0] = short(mvs[k].x); out.parts[k][1] = short(mvs[k].y); }
     for (int i = 0; i < 4; i++) { res[py * 16 + px + i] = float(s.a[i]) - a[i]; res[py * 16 + px + 4 + i] = float(s.b[i]) - b[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 whole_cost = 0, part_cost = 0; uint whole = 0, parts = 0; device short *coef = coefs + mb * COEF_PER_MB;
-    code_area<16>(res, tmp, level, back, 16, p.qp, lambda, t, whole_cost, whole); code_area<8>(res, tmp, level + 256, back + 256, 16, p.qp, lambda, t, part_cost, parts);
-    bool split = parts && part_cost.x + part_cost.y + part_cost.z + part_cost.w + lambda * BITS_SPLIT < whole_cost.x; out.mode = split; uint coded = split ? parts : whole ? 15u : 0u; int o = split ? 256 : 0;
-    { int q = (py >> 3) * 2 + int(t & 1), at = o + py * 16 + px; bool any = coded >> q & 1; device uchar *w = rec + ls + py * st + px;
-      if (any) { for (int i = 0; i < 8; i += 4) *(device packed_short4 *)(coef + py * 16 + px + i) = packed_short4(level[at + i], level[at + i + 1], level[at + i + 2], level[at + i + 3]); a += float4(back[at], back[at + 1], back[at + 2], back[at + 3]); b += float4(back[at + 4], back[at + 5], back[at + 6], back[at + 7]); }
+    float4 whole_cost = 0, part_cost = 0, upper = 0, lower = 0; uint whole = 0, parts = 0, over = 0, under = 0; device short *coef = coefs + mb * COEF_PER_MB; // three choices of transform, one after another in `level` and `back`
+    if (!units) code_area<16>(res, tmp, level, back, 16, p.qp, lambda, t, whole_cost, whole);
+    code_area<8>(res, tmp, level + 256, back + 256, 16, p.qp, lambda, t, part_cost, parts); code_area<4>(res, tmp, level + 512, back + 512, 8, p.qp, lambda, t, upper, over); code_area<4>(res + 128, tmp, level + 640, back + 640, 8, p.qp, lambda, t, lower, under);
+    float4 small_cost = float4(upper.xy, lower.xy) + lambda * BITS_SMALL; uint small = 0, tiny = over | under << 8, split_mask = 0; float split_cost = lambda * BITS_SPLIT;
+    for (int q = 0; q < 4; q++) { uint area = (0x33u << (q & 1) * 2) << (q >> 1) * 8; bool four = (tiny & area) && small_cost[q] < part_cost[q]; if (four) small |= 1u << q; split_mask |= four ? tiny & area : parts >> q & 1 ? area : 0u; split_cost += four ? small_cost[q] : part_cost[q]; }
+    bool split = units || (split_mask && split_cost < whole_cost.x); out.mode = (split ? 1 : 0) | (units ? 2 : 0); out.chroma_mode = split ? uchar(small) : 0; out.nonzero = split ? split_mask : whole ? 0xffffu : 0u;
+    { int from = split ? (small >> quarter & 1 ? 512 : 256) : 0, at = from + py * 16 + px; device uchar *w = rec + ls + py * st + px;
+      for (int h = 0; h < 2; h++) if (out.nonzero >> ((py >> 2) * 4 + (px >> 2) + h) & 1) { int o = at + h * 4; *(device packed_short4 *)(coef + py * 16 + px + h * 4) = packed_short4(level[o], level[o + 1], level[o + 2], level[o + 3]); float4 d = float4(back[o], back[o + 1], back[o + 2], back[o + 3]); if (h) b += d; else a += d; }
       store4(w, int4(a)); store4(w + 4, int4(b)); }
-    for (int q = 0; q < 4; q++) if (coded >> q & 1) out.nonzero |= (0x33u << (q & 1) * 2) << (q >> 1) * 8;
 
-    // Chroma: both planes side by side, Cb in columns 0-7. The vector is in eighths here.
-    int2 cat = int2(mx, my) * 8 + (mv >> 3), cf = mv & 7, cmax = int2(p.width, p.height) / 2 - 1; float clambda = rd_lambda(p.qpc);
-    for (int i = int(t); i < 11 * 8; i += 32) {
-        int y = clamp(cat.y + (i >> 3) - 1, 0, cmax.y), x = cat.x + (i & 7); float2 v = 0;
-        for (int k = 0; k < 4; k++) { int xx = clamp(x + k - 1, 0, cmax.x); v += CTAPS[cf.x][k] * float2(ref[uv + y * st + xx * 2], ref[uv + y * st + xx * 2 + 1]); }
-        rows[(i >> 3) * 16 + (i & 7)] = v.x; rows[(i >> 3) * 16 + (i & 7) + 8] = v.y;
+    // Chroma, by 4x4 quarters because each can have its own vector, which is in eighths here: rows[quarter][y][x][plane].
+    int2 cmax = int2(p.width, p.height) / 2 - 1; float clambda = rd_lambda(p.qpc);
+    for (int i = int(t); i < 4 * 7 * 4; i += 32) {
+        int q = i / 28, y0 = i % 28 / 4, x0 = i & 3; int2 cf = mvs[q] & 7, cat = int2(mx * 8 + (q & 1) * 4, my * 8 + (q >> 1) * 4) + (mvs[q] >> 3); int y = clamp(cat.y + y0 - 1, 0, cmax.y), x = cat.x + x0; float2 v = 0;
+        for (int k = 0; k < 4; k++) { float w = CTAPS[cf.x][k]; if (w == 0) continue; int xx = clamp(x + k - 1, 0, cmax.x); v += w * float2(ref[uv + y * st + xx * 2], ref[uv + y * st + xx * 2 + 1]); }
+        rows[i * 2] = v.x; rows[i * 2 + 1] = v.y;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    int cy = int(t >> 2), cx = int(t & 3) * 4; float4 c = 0; // four samples of one plane: Cb for t & 3 of 0 and 1
-    for (int k = 0; k < 4; k++) { threadgroup float *r = rows + (cy + k) * 16 + cx; c += CTAPS[cf.y][k] * float4(r[0], r[1], r[2], r[3]); }
-    c = clamp(floor((floor(c / 64) + 32) / 64), 0.0f, 255.0f); int plane = cx >> 3, first = (cx & 7) * 2 + plane;
+    int cy = int(t >> 2), cx = int(t & 3) * 4, plane = cx >> 3, first = (cx & 7) * 2 + plane; float4 c = 0; // four samples of one plane
+    { int q = (cy >> 2) * 2 + (cx >> 2 & 1), f = mvs[q].y & 7; for (int k = 0; k < 4; k++) { threadgroup float *r = rows + ((q * 7 + (cy & 3) + k) * 4) * 2 + plane; c += CTAPS[f][k] * float4(r[0], r[2], r[4], r[6]); } }
+    c = clamp(floor((floor(c / 64) + 32) / 64), 0.0f, 255.0f);
     for (int i = 0; i < 4; i++) res[cy * 16 + cx + i] = float(src[cs + cy * st + first + i * 2]) - c[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint planes = 0; float4 unused; if (split) code_area<4>(res, tmp, level, back, 8, p.qpc, clambda, t, unused, planes); else code_area<8>(res, tmp, level, back, 8, p.qpc, clambda, t, unused, planes);
@@ -173,6 +197,7 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
 // all vertical edges of a picture are independent, and then all horizontal ones. ----
 constant uchar BETA[52] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6,7,8,9,10,11,12,13,14,15,16,17,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64};
 constant uchar TC[54] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,5,5,6,6,7,8,9,10,11,13,14,16,18,20,22,24};
+inline int2 mv_at(device const Macroblock &m, int bx, int by) { int q = (by >> 1) * 2 + (bx >> 1); return m.mode & 2 ? int2(m.parts[q][0], m.parts[q][1]) : int2(m.mvx, m.mvy); }
 inline int qp_at(device const Macroblock &m, int bx, int by) { return int(m.modes[1] >> ((by >> 1) * 2 + (bx >> 1)) * 8) & 255; }
 // Four lines of a luma edge; `a` steps across the edge, `b` along it.
 void filter_luma(device uchar *s, int a, int b, int qp, int strength) {
@@ -198,10 +223,11 @@ void filter_luma(device uchar *s, int a, int b, int qp, int strength) {
 void filter_ctb(constant FrameParams &p, device uchar *rec, device const Macroblock *mbs, int2 id, bool vertical) {
     int mb = id.y * p.mbw + id.x, st = p.width, a = vertical ? 1 : st, b = vertical ? st : 1; device const Macroblock &q = mbs[mb]; bool picture_edge = vertical ? id.x == 0 : id.y == 0;
     for (int e = picture_edge ? 1 : 0; e < (q.mode ? 2 : 1); e++) {
-        device const Macroblock &n = e ? q : mbs[mb - (vertical ? 1 : p.mbw)]; bool intra = q.type != MB_INTER || n.type != MB_INTER, moved = !e && (abs(int(q.mvx) - int(n.mvx)) >= 4 || abs(int(q.mvy) - int(n.mvy)) >= 4);
-        if (!intra && !moved && !(q.nonzero | n.nonzero)) continue;
+        device const Macroblock &n = e ? q : mbs[mb - (vertical ? 1 : p.mbw)]; bool intra = q.type != MB_INTER || n.type != MB_INTER, units = (q.mode | n.mode) & 2;
+        if (!intra && !units && !(q.nonzero | n.nonzero) && q.mvx == n.mvx && q.mvy == n.mvy) continue;
         for (int i = 0; i < 4; i++) {
             int across = e * 2, qx = vertical ? across : i, qy = vertical ? i : across, px = vertical ? (across + 3) & 3 : i, py = vertical ? i : (across + 3) & 3;
+            bool moved = !intra && any(abs(mv_at(q, qx, qy) - mv_at(n, px, py)) >= 4);
             int strength = intra ? 2 : moved || (q.nonzero >> (qy * 4 + qx) & 1) || (n.nonzero >> (py * 4 + px) & 1) ? 1 : 0; if (!strength) continue;
             int qp = (qp_at(q, qx, qy) + qp_at(n, px, py) + 1) >> 1; filter_luma(rec + (id.y * 16 + qy * 4) * st + id.x * 16 + qx * 4, a, b, qp, strength);
             if (strength < 2 || e) continue; // chroma edges are 16 luma samples apart

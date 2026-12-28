@@ -137,7 +137,7 @@ static void encode_picture(m264_encoder *e, id<MTLComputeCommandEncoder> c) {
     [c setComputePipelineState:g.args]; [c dispatchThreads:one threadsPerThreadgroup:one];
     if (e->cavlc) for (NSUInteger i = 0; i < 3; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){20 * 19 * 4 * 4, 20 * 24 * 4, 384}[i] atIndex:i];
     if (e->vp8) for (NSUInteger i = 0; i < 3; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){23 * 16 * 3 * 4, 384, 64}[i] atIndex:i];
-    if (e->hevc) for (NSUInteger i = 0; i < 5; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){25 * 16 * 3 * 4, 1024, 1024, 2048, 1024}[i] atIndex:i];
+    if (e->hevc) for (NSUInteger i = 0; i < 5; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){4 * 3 * 17 * 8 * 4, 1024, 1024, 3072, 1536}[i] atIndex:i];
     [c setComputePipelineState:g.inter]; [c dispatchThreadgroupsWithIndirectBuffer:e->indirect indirectBufferOffset:0 threadsPerThreadgroup:group];
 }
 // The filter of HEVC runs on the GPU after the entropy coder has settled every QP. Nobody waits for it: the next

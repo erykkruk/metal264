@@ -13,12 +13,13 @@ inline S16 pick(const S16 &mask, const S16 &a, const S16 &b) { return (mask & a)
 inline S16 least(const S16 &a, const S16 &b) { return pick(a < b, a, b); }
 inline S16 most(const S16 &a, const S16 &b) { return pick(a > b, a, b); }
 inline S16 c(const S16 &v) { return most(least(v, S16{} + 127), S16{} - 128); } // the clamp of the specification
+inline bool none(const S16 &v) { uint64_t w[4]; memcpy(w, &v, sizeof w); return !(w[0] | w[1] | w[2] | w[3]); }
 inline S16 distance(const S16 &a, const S16 &b) { S16 d = a - b; return most(d, -d); }
 // p[0..7] = p3 p2 p1 p0 q0 q1 q2 q3
 void filter(U8 *p, const Limits &l, bool whole) {
     S16 v[8]; for (int i = 0; i < 8; i++) v[i] = wide(p[i]);
     S16 rough = most(distance(v[2], v[3]), distance(v[5], v[4])), inner = most(rough, most(most(distance(v[0], v[1]), distance(v[1], v[2])), most(distance(v[7], v[6]), distance(v[6], v[5]))));
-    S16 on = (distance(v[3], v[4]) * 2 + (distance(v[2], v[5]) >> 1) <= S16{} + int16_t(whole ? l.edge_mb : l.edge_sub)) & (inner <= S16{} + int16_t(l.interior)); if (!__builtin_reduce_or(on)) return;
+    S16 on = (distance(v[3], v[4]) * 2 + (distance(v[2], v[5]) >> 1) <= S16{} + int16_t(whole ? l.edge_mb : l.edge_sub)) & (inner <= S16{} + int16_t(l.interior)); if (none(on)) return;
     S16 varies = rough > S16{} + int16_t(l.variance); for (S16 &x : v) x -= 128; S16 p2 = v[1], p1 = v[2], p0 = v[3], q0 = v[4], q1 = v[5], q2 = v[6];
     S16 outer = c(p1 - q1), full = c(outer + 3 * (q0 - p0)); // with the outer taps
     auto simple = [&](const S16 &a, S16 &np, S16 &nq) { S16 f = c(a + 4) >> 3; np = c(p0 + (c(a + 3) >> 3)); nq = c(q0 - f); return f; };

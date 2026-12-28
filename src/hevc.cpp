@@ -30,7 +30,7 @@ int level_for(const Hevc::Stream &s) { // Tables A.8 and A.9: picture size and s
 }
 }
 bool Hevc::fits(int width, int height) { return int64_t((width + 15) & ~15) * ((height + 15) & ~15) <= MAX_PICTURE; }
-Hevc::Hevc(const Stream &stream) : s(stream), skipped(size_t(s.mbw * s.mbh)), modes(size_t(s.mbw * 4 * (s.mbh * 4))), depths(size_t(s.mbw * s.mbh)) {}
+Hevc::Hevc(const Stream &stream) : s(stream), vectors(size_t(s.mbw * 2 * (s.mbh * 2))), skipped(vectors.size()), modes(size_t(s.mbw * 4 * (s.mbh * 4))), depths(size_t(s.mbw * s.mbh)) {}
 void Hevc::profile_tier_level(BitWriter &w) {
     w.put(1, 8); w.put(0x60000000, 32); // main profile, main tier; compatible with main and main 10
     w.put(11, 4); w.put(0, 32); w.put(0, 12); w.put(uint32_t(level_for(s)), 8); // progressive, not packed, frames only
@@ -42,7 +42,7 @@ void Hevc::parameter_sets() {
         BitWriter w; w.put(0, 4); w.put(0, 3); w.put(1, 1); profile_tier_level(w); w.ue(0); w.ue(1); int cw = s.mbw * CTB, ch = s.mbh * CTB; w.ue(uint32_t(cw)); w.ue(uint32_t(ch));
         bool crop = cw != s.width || ch != s.height; w.put(crop, 1); if (crop) { w.ue(0); w.ue(uint32_t(cw - s.width) / 2); w.ue(0); w.ue(uint32_t(ch - s.height) / 2); }
         w.ue(0); w.ue(0); w.ue(POC_BITS - 4); w.put(1, 1); w.ue(1); w.ue(0); w.ue(0);
-        w.ue(0); w.ue(1); w.ue(0); w.ue(2); w.ue(1); w.ue(1); // coding blocks 8 to 16, transforms 4 to 16, one split of the transform tree
+        w.ue(0); w.ue(1); w.ue(0); w.ue(2); w.ue(2); w.ue(1); // coding blocks 8 to 16, transforms 4 to 16, two splits of the transform tree between pictures and one inside
         w.put(0, 4); w.ue(1); w.ue(1); w.ue(0); w.ue(0); w.put(1, 1); // no scaling lists, AMP, SAO or PCM; one reference set: the picture before
         w.put(0, 3); // no long-term references, temporal vector prediction or strong smoothing
         w.put(1, 1); w.put(0, 2); w.put(1, 1); w.put(5, 3); w.put(0, 1); w.put(1, 1); w.put(1, 8); w.put(1, 8); w.put(1, 8); // VUI: BT.709, limited range
@@ -113,43 +113,70 @@ void Hevc::mvd(int x, int y) { // 7.3.8.9
     int d[2] = {x, y}; for (int v : d) w.bin(ctx[CTX_MVD], v != 0); for (int v : d) if (v) w.bin(ctx[CTX_MVD + 1], std::abs(v) > 1);
     for (int v : d) if (v) { int a = std::abs(v) - 2; if (a >= 0) { int k = 1; while (a >= 1 << k) { w.bypass(1, 1); a -= 1 << k++; } w.bypass(0, 1); w.bypass(uint32_t(a), k); } w.bypass(v < 0, 1); }
 }
-namespace { struct Vector { int x, y; bool there; bool same(const Vector &o) const { return there && o.there && x == o.x && y == o.y; } }; }
-void Hevc::inter_ctb(Macroblock *mbs, int x, int y, const int16_t *coefs) {
-    int mb = y * s.mbw + x; Macroblock &m = mbs[mb]; bool left = x > 0, above = y > 0, residuals = m.nonzero || m.modes[0]; uint8_t &skip = skipped[size_t(mb)];
-    // Every block is 16x16 and nothing is split in a P frame, so the split context never moves off its first value.
-    w.bin(ctx[CTX_SPLIT], 0);
-    auto at = [&](int dx, int dy, bool there) { if (!there) return Vector{0, 0, false}; const Macroblock &n = mbs[mb + dy * s.mbw + dx]; return Vector{n.mvx, n.mvy, true}; };
-    Vector a1 = at(-1, 0, left), b1 = at(0, -1, above), b0 = at(1, -1, above && x + 1 < s.mbw), b2 = at(-1, -1, left && above), me = {m.mvx, m.mvy, true};
-    Vector list[MERGE_CANDIDATES]; int n = 0; // 8.5.3.2.2 to 8.5.3.2.5; the block below left is never there
-    if (a1.there) list[n++] = a1; if (b1.there && !b1.same(a1)) list[n++] = b1; if (b0.there && !b0.same(b1)) list[n++] = b0; if (n < 4 && b2.there && !b2.same(a1) && !b2.same(b1)) list[n++] = b2;
+// The residual of an 8x8 luma block and its chroma, `depth` splits below the coding unit (7.3.8.8, 7.3.8.10).
+void Hevc::transform_8(const Macroblock &m, int q, bool u, bool v, int depth, const int16_t *coefs) {
+    const int ox = q & 1, oy = q >> 1, first = oy * 8 + ox * 2; const int16_t *c = coefs + oy * 128 + ox * 8, *cb = coefs + COEF_HEVC_CHROMA + oy * 32 + ox * 4, *cr = cb + 64;
+    if (!(m.chroma_mode >> q & 1)) {
+        bool l = m.nonzero >> first & 1; if (depth || u || v) w.bin(ctx[CTX_CBF_LUMA + (depth ? 0 : 1)], l); if (l || u || v) qp_delta();
+        if (l) residual(c, 16, 3, true, 0);
+        if (u) residual(cb, 8, 2, false, 0);
+        if (v) residual(cr, 8, 2, false, 0);
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        bool l = m.nonzero >> (first + (i >> 1) * 4 + (i & 1)) & 1; w.bin(ctx[CTX_CBF_LUMA], l); if (l || u || v) qp_delta();
+        if (l) residual(c + (i >> 1) * 64 + (i & 1) * 4, 16, 2, true, 0);
+        if (i == 3) { if (u) residual(cb, 8, 2, false, 0); if (v) residual(cr, 8, 2, false, 0); } // four small blocks share one of each chroma
+    }
+}
+// One coding unit of `size` 8x8 blocks each way, at 8x8 block (bx, by) of the picture.
+void Hevc::inter_cu(Macroblock &m, int x, int y, int bx, int by, int size, const int16_t *coefs) {
+    const int row = s.mbw * 2, ctb = y * s.mbw + x, q = (by & 1) * 2 + (bx & 1); const Vector me = size == 2 ? Vector{m.mvx, m.mvy, true} : Vector{m.parts[q][0], m.parts[q][1], true};
+    auto there = [&](int ux, int uy) { if (ux < 0 || uy < 0 || ux >= row || uy >= s.mbh * 2) return false; int other = (uy >> 1) * s.mbw + (ux >> 1); return other < ctb || (other == ctb && (uy & 1) * 2 + (ux & 1) < q); }; // decoded already (6.4.1)
+    auto at = [&](int ux, int uy) { return there(ux, uy) ? vectors[size_t(uy * row + ux)] : Vector{0, 0, false}; };
+    const Vector a0 = at(bx - 1, by + size), a1 = at(bx - 1, by + size - 1), b0 = at(bx + size, by - 1), b1 = at(bx + size - 1, by - 1), b2 = at(bx - 1, by - 1); Vector list[MERGE_CANDIDATES]; int n = 0; // 8.5.3.2.2 to 8.5.3.2.5
+    if (a1.there) list[n++] = a1;
+    if (b1.there && !b1.same(a1)) list[n++] = b1;
+    if (b0.there && !b0.same(b1)) list[n++] = b0;
+    if (a0.there && !a0.same(a1)) list[n++] = a0;
+    if (n < 4 && b2.there && !b2.same(a1) && !b2.same(b1)) list[n++] = b2;
     while (n < MERGE_CANDIDATES) list[n++] = {0, 0, true};
+    uint32_t luma = size == 2 ? m.nonzero : m.nonzero >> ((q >> 1) * 8 + (q & 1) * 2) & 0x33, u = size == 2 ? m.modes[0] & 15 : m.modes[0] >> q & 1, v = size == 2 ? m.modes[0] >> 4 & 15 : m.modes[0] >> (4 + q) & 1; bool residuals = luma || u || v;
     int merge = 0; while (merge < MERGE_CANDIDATES && !list[merge].same(me)) merge++;
-    bool merged = merge < MERGE_CANDIDATES; skip = merged && !residuals;
-    auto merge_index = [&] { if (merge) { w.bin(ctx[CTX_MERGE_INDEX], 1); for (int i = 1; i < merge; i++) w.bypass(1, 1); if (merge < MERGE_CANDIDATES - 1) w.bypass(0, 1); } else w.bin(ctx[CTX_MERGE_INDEX], 0); };
-    w.bin(ctx[CTX_SKIP + (left && skipped[size_t(mb - 1)]) + (above && skipped[size_t(mb - s.mbw)])], skip);
-    m.modes[1] = uint32_t(qp_before) * 0x01010101u;
-    if (skip) { merge_index(); return; }
+    const bool merged = merge < MERGE_CANDIDATES, skip = merged && !residuals;
+    auto merge_index = [&] { w.bin(ctx[CTX_MERGE_INDEX], merge > 0); for (int i = 1; i < merge; i++) w.bypass(1, 1); if (merge && merge < MERGE_CANDIDATES - 1) w.bypass(0, 1); };
+    w.bin(ctx[CTX_SKIP + (there(bx - 1, by) && skipped[size_t(by * row + bx - 1)]) + (there(bx, by - 1) && skipped[size_t((by - 1) * row + bx)])], skip);
+    for (int yy = 0; yy < size; yy++) for (int xx = 0; xx < size; xx++) { size_t i = size_t((by + yy) * row + bx + xx); vectors[i] = me; skipped[i] = skip; }
+    auto settle = [&] { uint32_t used = uint32_t(qp_sent ? qp_now : qp_before); if (size == 2) m.modes[1] = used * 0x01010101u; else m.modes[1] = (m.modes[1] & ~(255u << q * 8)) | used << q * 8; };
+    if (skip) { merge_index(); settle(); return; }
     w.bin(ctx[CTX_PRED_MODE], 0); w.bin(ctx[CTX_PART], 1); w.bin(ctx[CTX_MERGE], merged);
     if (merged) merge_index();
     else {
-        Vector a = a1, b = b0.there ? b0 : b1.there ? b1 : b2, c[2] = {{0, 0, true}, {0, 0, true}}; int k = 0; // 8.5.3.2.6; without a left candidate the upper one serves as both
-        if (a.there) c[k++] = a; if (b.there && !b.same(a)) c[k++] = b;
-        int d0 = std::abs(m.mvx - c[0].x) + std::abs(m.mvy - c[0].y), d1 = std::abs(m.mvx - c[1].x) + std::abs(m.mvy - c[1].y), pick = d1 < d0;
-        mvd(m.mvx - c[pick].x, m.mvy - c[pick].y); w.bin(ctx[CTX_MVP], pick); w.bin(ctx[CTX_ROOT_CBF], residuals);
-        if (!residuals) return;
+        const Vector a = a0.there ? a0 : a1, b = b0.there ? b0 : b1.there ? b1 : b2; Vector c[2] = {{0, 0, true}, {0, 0, true}}; int k = 0; // 8.5.3.2.6; without a left candidate the upper one serves as both
+        if (a.there) c[k++] = a;
+        if (b.there && !b.same(a)) c[k++] = b;
+        int d0 = std::abs(me.x - c[0].x) + std::abs(me.y - c[0].y), d1 = std::abs(me.x - c[1].x) + std::abs(me.y - c[1].y), pick = d1 < d0;
+        mvd(me.x - c[pick].x, me.y - c[pick].y); w.bin(ctx[CTX_MVP], pick); w.bin(ctx[CTX_ROOT_CBF], residuals); if (!residuals) { settle(); return; }
     }
-    qp_now = m.qp; const int16_t *c = coefs + mb * COEF_PER_MB, *cb = c + COEF_HEVC_CHROMA, *cr = cb + 64; uint32_t ucb = m.modes[0] & 15, ucr = m.modes[0] >> 4 & 15;
-    w.bin(ctx[CTX_TRANSFORM_SPLIT + 1], m.mode); w.bin(ctx[CTX_CBF_CHROMA], ucb != 0); w.bin(ctx[CTX_CBF_CHROMA], ucr != 0);
-    if (!m.mode) {
-        if (ucb | ucr) w.bin(ctx[CTX_CBF_LUMA + 1], m.nonzero != 0);
-        qp_delta(); if (m.nonzero) residual(c, 16, 4, true, 0); if (ucb) residual(cb, 8, 3, false, 0); if (ucr) residual(cr, 8, 3, false, 0);
-    } else for (int q = 0; q < 4; q++) {
-        int ox = (q & 1), oy = q >> 1; bool l = m.nonzero >> (oy * 8 + ox * 2) & 1, u = ucb >> q & 1, v = ucr >> q & 1;
-        if (ucb) w.bin(ctx[CTX_CBF_CHROMA + 1], u); if (ucr) w.bin(ctx[CTX_CBF_CHROMA + 1], v); w.bin(ctx[CTX_CBF_LUMA], l);
-        if (l || u || v) qp_delta();
-        if (l) residual(c + oy * 128 + ox * 8, 16, 3, true, 0); if (u) residual(cb + oy * 32 + ox * 4, 8, 2, false, 0); if (v) residual(cr + oy * 32 + ox * 4, 8, 2, false, 0);
+    const bool split = size == 2 ? m.mode & 1 : m.chroma_mode >> q & 1; w.bin(ctx[CTX_TRANSFORM_SPLIT + (size == 2 ? 1 : 2)], split); w.bin(ctx[CTX_CBF_CHROMA], u != 0); w.bin(ctx[CTX_CBF_CHROMA], v != 0);
+    if (size == 1) transform_8(m, q, u, v, 0, coefs);
+    else if (!split) {
+        if (u | v) w.bin(ctx[CTX_CBF_LUMA + 1], luma != 0);
+        qp_delta(); if (luma) residual(coefs, 16, 4, true, 0);
+        if (u) residual(coefs + COEF_HEVC_CHROMA, 8, 3, false, 0);
+        if (v) residual(coefs + COEF_HEVC_CHROMA + 64, 8, 3, false, 0);
+    } else for (int i = 0; i < 4; i++) {
+        bool cu = u >> i & 1, cv = v >> i & 1; w.bin(ctx[CTX_TRANSFORM_SPLIT + 2], m.chroma_mode >> i & 1); if (u) w.bin(ctx[CTX_CBF_CHROMA + 1], cu);
+        if (v) w.bin(ctx[CTX_CBF_CHROMA + 1], cv);
+        transform_8(m, i, cu, cv, 1, coefs);
     }
-    qp_before = qp_now; m.modes[1] = uint32_t(qp_now) * 0x01010101u;
+    settle();
+}
+void Hevc::inter_ctb(Macroblock *mbs, int x, int y, const int16_t *coefs) {
+    int mb = y * s.mbw + x; Macroblock &m = mbs[mb]; const int16_t *c = coefs + mb * COEF_PER_MB; bool units = m.mode & 2; qp_now = m.qp;
+    w.bin(ctx[CTX_SPLIT + (x > 0 && depths[size_t(mb - 1)]) + (y > 0 && depths[size_t(mb - s.mbw)])], units); depths[size_t(mb)] = units;
+    if (!units) inter_cu(m, x, y, x * 2, y * 2, 2, c); else for (int q = 0; q < 4; q++) inter_cu(m, x, y, x * 2 + (q & 1), y * 2 + (q >> 1), 1, c);
+    if (qp_sent) qp_before = qp_now;
 }
 int Hevc::luma_mode_at(int bx, int by) const { return modes[size_t(by * s.mbw * 4 + bx)]; }
 // One coding unit of a keyframe, `size` 16 or 8, at 4x4 block (qx, qy) of its CTB.

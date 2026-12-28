@@ -4,11 +4,11 @@ constant int DEQUANT[6][3] = {{10,16,13},{11,18,14},{13,20,16},{14,23,18},{16,25
 constant int POS_CLASS[16] = {0,2,0,2, 2,1,2,1, 0,2,0,2, 2,1,2,1};
 constant int ZIGZAG[16] = {0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15};
 constant int MAX_LEVEL = 2000; // keeps CAVLC level_prefix <= 15, as Baseline requires
-constant float INTER_ROUND = 0.25, CHROMA_ROUND = 0.17; // the rounding offsets of quantization
-constant float BITS_ONE = 3.5, BITS_MORE = 4.5, BITS_FAR = 1.0, BITS_BLOCK = 2.0, BITS_GROUP = 2.0; // roughly what the entropy coder needs
-constant float LAMBDA_SQUARES = 0.6, LAMBDA_SUMS = 1.0; // the price of a bit in squared and in absolute differences, at QP 12
-constant float SAME_BLOCK = 2.0; // below these many steps the difference of a 4x4 block is not coded
-constant float STILL_ENOUGH = 1.0; // a mean difference with which no search is started
+constant float INTER_ROUND = 0.33, CHROMA_ROUND = 0.235; // the rounding offsets of quantization
+constant float BITS_ONE = 2.53, BITS_MORE = 4.5, BITS_FAR = 0.809, BITS_BLOCK = 2.85, BITS_GROUP = 2.0; // roughly what the entropy coder needs
+constant float LAMBDA_SQUARES = 0.772, LAMBDA_SUMS = 1.0; // the price of a bit in squared and in absolute differences, at QP 12
+constant float SAME_BLOCK = 3.1; // below these many steps the difference of a 4x4 block is not coded
+constant float STILL_ENOUGH = 1.57; // a mean difference with which no search is started
 constant int SPARE = 5, REACH = 2048; // samples around a block that interpolation may read; the longest vector
 inline float rd_lambda(int qp) { return LAMBDA_SQUARES * exp2(float(qp - 12) / 3); }
 
@@ -128,7 +128,7 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
     if (mine || !luma) inverse4x4(r);
     if (on) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) rec[at + y * st + x * inc] = uchar(clamp(base[y][x] + r[y][x], 0, 255));
     uint coded = simd_or(luma && mine ? 1u << (by * 4 + bx) : 0u), groups = simd_or(luma && group ? 1u << (t >> 2) : 0u), chroma = simd_or(on && !luma ? (group ? 2u : 0u) | (any ? 1u : 0u) : 0u);
-    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, uchar(groups | (chroma & 2 ? 2u : chroma) << 4), coded, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}}; mbs[mb] = out; }
+    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, uchar(groups | (chroma & 2 ? 2u : chroma) << 4), coded, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}, {{0, 0}, {0, 0}, {0, 0}, {0, 0}}}; mbs[mb] = out; }
 }
 
 // ---- Intra 4x4 (8.3.1.2). `e` holds the neighbours in one line: left bottom-up, corner, top left to right:

@@ -133,7 +133,7 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
     int4 r[4] = {0, 0, 0, 0}; if (keep) for (int k = first; k < 16; k++) { int q = ZIGZAG[k]; r[q >> 2][q & 3] = int(level[k]) * int(k ? acstep : dcstep); }
     if (luma) r[0][0] = dc; inverse4(r);
     if (on) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) rec[at + y * st + x * inc] = uchar(clamp(base[y][x] + r[y][x], 0, 255));
-    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, mbs[mb].mode, 0, 0, coded & 0xffff, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}}; out.modes[0] = coded >> 16 | (keep2 ? 256u : 0u); mbs[mb] = out; }
+    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, mbs[mb].mode, 0, 0, coded & 0xffff, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}, {{0, 0}, {0, 0}, {0, 0}, {0, 0}}}; out.modes[0] = coded >> 16 | (keep2 ? 256u : 0u); mbs[mb] = out; }
 }
 
 // ---- Keyframe: a direction for every 4x4 block and for every macroblock, from the source picture. The CPU
