@@ -135,7 +135,7 @@ Not supported: B frames, CABAC in H.264, 10-bit, VP9, AV1, Intel Macs.
 
 **Why VP8 in this decade?** Every WebRTC peer has to support it, some devices play it better than H.264, and no Apple hardware encodes it. The usual answer is libvpx on the CPU, at six to ten times the CPU time.
 
-**Does it work without a Mac?** The kernels do not. The CPU half of VP8 (`src/vp8*.cpp`) uses nothing from Apple and gives the same bytes on x86-64, so a port to another GPU can keep it.
+**Does it work without a Mac?** The kernels do not. The CPU half of VP8 (`src/vp8*.cpp`) uses nothing from Apple and gives the same bytes on x86-64, so a port to another GPU can keep it. [cudavp8](https://github.com/erykkruk/cudavp8) is doing that for NVIDIA.
 
 **Does it run on iPhone or iPad?** Not tried. Nothing in the shaders is specific to macOS.
 
