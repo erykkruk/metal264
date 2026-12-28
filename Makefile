@@ -35,10 +35,17 @@ tools: build/quality build/vtbench
 build/libgstmetal264.dylib: plugins/gstreamer/gstmetal264.cpp build/libmetal264.a
 	$(CXX) $(CXXFLAGS) -dynamiclib $< build/libmetal264.a $$(pkg-config --cflags --libs gstreamer-video-1.0) $(LIBS) -o $@
 gstreamer: build/libgstmetal264.dylib
-test: build/metal264 build/api_test
+# The hash is that of tests/portable.cpp on every architecture.
+PORTABLE = 1b528ea973458e05
+build/portable: tests/portable.cpp src/vp8.cpp src/vp8_intra.cpp src/vp8_filter.cpp $(wildcard src/*.h)
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -ffp-contract=off $(filter %.cpp,$^) -o $@
+portable: build/portable
+	@test "$$(build/portable)" = $(PORTABLE) && echo "ok   portable"
+test: build/metal264 build/api_test portable
 	tests/run.sh
 validate: build/metal264 build/api_test
 	VALIDATE=1 tests/run.sh
 clean:
 	rm -rf build
-.PHONY: tools gstreamer test validate clean
+.PHONY: tools gstreamer portable test validate clean

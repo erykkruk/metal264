@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0 - 2026-12-28
+
+- **HEVC** (`M264_HEVC`, `--hevc`): Main profile with 8x8 and 16x16 motion, transforms from 4x4 to 16x16, all intra directions, CABAC, and the loop filter on the GPU.
+- **VP8** (`M264_VP8`, `--vp8`): the picture work on the GPU. The CPU half is portable C++ with the same bytes on ARM and x86-64.
+- GStreamer elements `metal265enc` and `metalvp8enc` next to `metal264enc`.
+- H.264 takes half the GPU time at slightly better quality: 32 threads share a macroblock instead of one thread each.
+- Every test source runs through every codec, and VP8 is read back by two decoders.
+- **Changed:** `m264_config` starts with the new field `codec`, so recompile your code.
+
 ## 0.5.0 - 2026-12-27
 
 - `high_profile`: announce High profile, for players that were opened with it. The GStreamer element does this by itself when downstream asks for `profile=high`.
