@@ -54,7 +54,7 @@ kernel void classify(constant FrameParams &frame [[buffer(0)]], Pixels src [[buf
         for (int y = by; y < by + 4; y++) for (int x = 0; x < 16; x += 4) { int4 d = abs(load4(src + cs + y * st + x) - load4(ref + cs + y * st + x)); s[(x >> 3) * 2] += d.x + d.z; s[(x >> 3) * 2 + 1] += d.y + d.w; }
         cworst = max(cworst, max(max(s.x, s.y), max(s.z, s.w)));
     }
-    uint mb = id.y * uint(p.mbw) + id.x; Macroblock m = {}; m.qp = uchar(p.qp); m.still_frames = uchar(still); mbs[mb] = m;
+    uint mb = id.y * uint(p.mbw) + id.x; Macroblock m = {}; m.qp = uchar(p.qp); m.still_frames = uchar(still); put(mbs[mb], m);
     if (worst >= limit || cworst >= climit) { list[atomic_fetch_add_explicit(count, 1, memory_order_relaxed)] = mb; return; }
     for (int y = 0; y < 16; y++) *(device packed_uint4 *)(rec + ls + y * st) = *(device const packed_uint4 *)(ref + ls + y * st);
     for (int y = 0; y < 8; y++) *(device packed_uint4 *)(rec + cs + y * st) = *(device const packed_uint4 *)(ref + cs + y * st);
@@ -128,7 +128,7 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
     if (mine || !luma) inverse4x4(r);
     if (on) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) rec[at + y * st + x * inc] = uchar(clamp(base[y][x] + r[y][x], 0, 255));
     uint coded = simd_or(luma && mine ? 1u << (by * 4 + bx) : 0u), groups = simd_or(luma && group ? 1u << (t >> 2) : 0u), chroma = simd_or(on && !luma ? (group ? 2u : 0u) | (any ? 1u : 0u) : 0u);
-    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, uchar(groups | (chroma & 2 ? 2u : chroma) << 4), coded, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}, {{0, 0}, {0, 0}, {0, 0}, {0, 0}}}; mbs[mb] = out; }
+    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, 0, 0, uchar(groups | (chroma & 2 ? 2u : chroma) << 4), coded, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}, {{0, 0}, {0, 0}, {0, 0}, {0, 0}}}; put(mbs[mb], out); }
 }
 
 // ---- Intra 4x4 (8.3.1.2). `e` holds the neighbours in one line: left bottom-up, corner, top left to right:
@@ -170,5 +170,5 @@ kernel void choose_intra(constant FrameParams &p [[buffer(0)]], Pixels src [[buf
 kernel void prepare_intra(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], device Macroblock *mbs [[buffer(4)]], device const Macroblock *prev [[buffer(8)]], Pixels before [[buffer(12)]],
                           uint2 id [[thread_position_in_grid]]) {
     int ls = int(id.y) * 16 * frame.width + int(id.x) * 16; uint mb = id.y * uint(frame.mbw) + id.x; int still = still_count(frame, src + ls, before + ls, prev[mb].still_frames);
-    Macroblock m = {}; m.still_frames = uchar(still); m.qp = uchar(adaptive_qp(frame, src + ls, still)); mbs[mb] = m;
+    Macroblock m = {}; m.still_frames = uchar(still); m.qp = uchar(adaptive_qp(frame, src + ls, still)); put(mbs[mb], m);
 }

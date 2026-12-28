@@ -36,7 +36,7 @@ kernel void classify(constant FrameParams &frame [[buffer(0)]], Pixels src [[buf
     }
     int4 u = csums[0], v = csums[1], c0 = int4(u.x + u.z, u.x - u.z, u.y + u.w, u.y - u.w), c1 = int4(v.x + v.z, v.x - v.z, v.y + v.w, v.y - v.w), cm = max(abs(c0 + c1), abs(c0 - c1));
     bool changed = float(worst) >= SAME_BLOCK * q || float(cworst) >= SAME_BLOCK * q || low_frequencies(sums) >= SAME_LOW * q || float(max(max(cm.x, cm.y), max(cm.z, cm.w))) >= SAME_LOW_CHROMA * q;
-    Macroblock m = {}; m.mode = uchar(segment); m.qp = uchar(qp); m.still_frames = uchar(still); mbs[mb] = m;
+    Macroblock m = {}; m.mode = uchar(segment); m.qp = uchar(qp); m.still_frames = uchar(still); put(mbs[mb], m);
     if (changed) { list[atomic_fetch_add_explicit(count, 1, memory_order_relaxed)] = mb; return; }
     for (int y = 0; y < 16; y++) *(device packed_uint4 *)(rec + ls + y * st) = *(device const packed_uint4 *)(ref + ls + y * st);
     for (int y = 0; y < 8; y++) *(device packed_uint4 *)(rec + cs + y * st) = *(device const packed_uint4 *)(ref + cs + y * st);
@@ -133,7 +133,7 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
     int4 r[4] = {0, 0, 0, 0}; if (keep) for (int k = first; k < 16; k++) { int q = ZIGZAG[k]; r[q >> 2][q & 3] = int(level[k]) * int(k ? acstep : dcstep); }
     if (luma) r[0][0] = dc; inverse4(r);
     if (on) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) rec[at + y * st + x * inc] = uchar(clamp(base[y][x] + r[y][x], 0, 255));
-    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, mbs[mb].mode, 0, 0, coded & 0xffff, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}, {{0, 0}, {0, 0}, {0, 0}, {0, 0}}}; out.modes[0] = coded >> 16 | (keep2 ? 256u : 0u); mbs[mb] = out; }
+    if (t == 0) { Macroblock out = {short(mv.x), short(mv.y), MB_INTER, mbs[mb].mode, 0, 0, coded & 0xffff, uchar(p.qp), mbs[mb].still_frames, {0, 0}, {0, 0}, {{0, 0}, {0, 0}, {0, 0}, {0, 0}}}; out.modes[0] = coded >> 16 | (keep2 ? 256u : 0u); put(mbs[mb], out); }
 }
 
 // ---- Keyframe: a direction for every 4x4 block and for every macroblock, from the source picture. The CPU
@@ -161,5 +161,5 @@ kernel void choose_intra(constant FrameParams &p [[buffer(0)]], Pixels src [[buf
 kernel void prepare_intra(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], device Macroblock *mbs [[buffer(4)]], device const Macroblock *prev [[buffer(8)]], Pixels before [[buffer(12)]],
                           uint2 id [[thread_position_in_grid]]) {
     int ls = int(id.y) * 16 * frame.width + int(id.x) * 16; uint mb = id.y * uint(frame.mbw) + id.x; int still = still_count(frame, src + ls, before + ls, prev[mb].still_frames), segment = pick_segment(frame, adaptive_qp(frame, src + ls, still), 0);
-    Macroblock m = {}; m.type = MB_INTRA16; m.mode = uchar(segment); m.still_frames = uchar(still); m.qp = uchar(segment_qp(frame, segment)); mbs[mb] = m;
+    Macroblock m = {}; m.type = MB_INTRA16; m.mode = uchar(segment); m.still_frames = uchar(still); m.qp = uchar(segment_qp(frame, segment)); put(mbs[mb], m);
 }

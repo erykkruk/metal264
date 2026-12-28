@@ -40,7 +40,7 @@ kernel void classify(constant FrameParams &frame [[buffer(0)]], Pixels src [[buf
     }
     int4 u = csums[0], v = csums[1], c0 = int4(u.x + u.z, u.x - u.z, u.y + u.w, u.y - u.w), c1 = int4(v.x + v.z, v.x - v.z, v.y + v.w, v.y - v.w), cm = max(abs(c0 + c1), abs(c0 - c1));
     bool changed = float(worst) >= SAME_BLOCK * q || float(cworst) >= SAME_BLOCK * qc || low_frequencies(sums) >= SAME_LOW * q || float(max(max(cm.x, cm.y), max(cm.z, cm.w))) >= SAME_LOW_CHROMA * qc;
-    uint mb = id.y * uint(p.mbw) + id.x; Macroblock m = {}; m.qp = uchar(p.qp); m.still_frames = uchar(still); mbs[mb] = m;
+    uint mb = id.y * uint(p.mbw) + id.x; Macroblock m = {}; m.qp = uchar(p.qp); m.still_frames = uchar(still); put(mbs[mb], m);
     if (changed) { list[atomic_fetch_add_explicit(count, 1, memory_order_relaxed)] = mb; return; }
     for (int y = 0; y < 16; y++) *(device packed_uint4 *)(rec + ls + y * st) = *(device const packed_uint4 *)(ref + ls + y * st);
     for (int y = 0; y < 8; y++) *(device packed_uint4 *)(rec + cs + y * st) = *(device const packed_uint4 *)(ref + cs + y * st);
@@ -190,7 +190,7 @@ kernel void encode_inter(constant FrameParams &frame [[buffer(0)]], Pixels src [
     if (split) out.modes[0] = (planes & 3) | (planes >> 2 & 12) | (planes >> 2 & 3) << 4 | (planes >> 6 & 3) << 6; else out.modes[0] = (planes & 1 ? 15u : 0u) | (planes & 2 ? 240u : 0u);
     bool any = planes >> (split ? (cy >> 2) * 4 + (cx >> 2) : plane) & 1; int at = cy * 16 + cx;
     for (int i = 0; i < 4; i++) { if (any) { coef[COEF_HEVC_CHROMA + plane * 64 + cy * 8 + (cx & 7) + i] = level[at + i]; c[i] += back[at + i]; } rec[cs + cy * st + first + i * 2] = uchar(clamp(c[i], 0.0f, 255.0f)); }
-    if (t == 0) mbs[mb] = out;
+    if (t == 0) put(mbs[mb], out);
 }
 
 // ---- Deblocking (8.7.2). Edges lie on an 8x8 grid and a filter changes at most three samples on each side, so
@@ -282,5 +282,5 @@ kernel void choose_intra(constant FrameParams &p [[buffer(0)]], Pixels src [[buf
 kernel void prepare_intra(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], device Macroblock *mbs [[buffer(4)]], device const Macroblock *prev [[buffer(8)]], Pixels before [[buffer(12)]],
                           uint2 id [[thread_position_in_grid]]) {
     int ls = int(id.y) * 16 * frame.width + int(id.x) * 16; uint mb = id.y * uint(frame.mbw) + id.x; int still = still_count(frame, src + ls, before + ls, prev[mb].still_frames);
-    Macroblock m = {}; m.type = MB_INTRA16; m.still_frames = uchar(still); m.qp = uchar(adaptive_qp(frame, src + ls, still)); mbs[mb] = m;
+    Macroblock m = {}; m.type = MB_INTRA16; m.still_frames = uchar(still); m.qp = uchar(adaptive_qp(frame, src + ls, still)); put(mbs[mb], m);
 }

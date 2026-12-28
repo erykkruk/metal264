@@ -28,6 +28,12 @@ inline void transpose4(thread int4 *m) {
     m[0] = int4(a.x,b.x,c.x,d.x); m[1] = int4(a.y,b.y,c.y,d.y); m[2] = int4(a.z,b.z,c.z,d.z); m[3] = int4(a.w,b.w,c.w,d.w);
 }
 
+// Field by field: with shader validation on, Metal loses the fields of a structure that is stored as a whole.
+inline void put(device Macroblock &to, thread const Macroblock &m) {
+    to.mvx = m.mvx; to.mvy = m.mvy; to.type = m.type; to.mode = m.mode; to.chroma_mode = m.chroma_mode; to.cbp = m.cbp; to.nonzero = m.nonzero; to.qp = m.qp; to.still_frames = m.still_frames;
+    for (int i = 0; i < 2; i++) { to.unused[i] = 0; to.modes[i] = m.modes[i]; }
+    for (int i = 0; i < 4; i++) { to.parts[i][0] = m.parts[i][0]; to.parts[i][1] = m.parts[i][1]; }
+}
 inline int mv_bits(int2 d) { uint2 u = uint2(abs(d)) * 2 + 1; return 2 * int(64 - clz(u.x) - clz(u.y)) - 2; }
 
 // ---- Input from an IOSurface: read on the GPU, extended to whole macroblocks, one 2x2 block per thread. ----
