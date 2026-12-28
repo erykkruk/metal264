@@ -242,42 +242,53 @@ kernel void filter_horizontal(constant FrameParams &p [[buffer(0)]], device ucha
 
 // ---- Keyframe. Directions are chosen for every block size at once, from the source picture, because the
 // reconstruction is not there yet. The CPU then picks the sizes and reconstructs in order (hevc_intra.cpp). ----
-void source_neighbours(Pixels src, constant FrameParams &p, int2 ctb, int qx, int qy, int n, thread short *e) {
-    int x0 = ctb.x * 16 + qx * 4, y0 = ctb.y * 16 + qy * 4, last = -1;
-    for (int i = 0; i <= 4 * n; i++) {
-        int x = i < 2 * n ? x0 - 1 : x0 + i - 2 * n - 1, y = i < 2 * n ? y0 + 2 * n - 1 - i : y0 - 1;
-        bool there = x >= 0 && y >= 0 && x < p.width && y < p.height && decoded_before((x >> 2) - ctb.x * 4, (y >> 2) - ctb.y * 4, qx, qy);
-        if (there) { e[i] = src[y * p.width + x]; if (last < 0) for (int k = 0; k < i; k++) e[k] = e[i]; last = i; } else if (last >= 0) e[i] = e[i - 1];
+// The three sizes of block are tried one after another. The 32 threads of a SIMD group share one CTB: a thread has eight
+// pixels of a row, which belong to one 16x16 or 8x8 block or to two 4x4 blocks, so all blocks of a size run at once.
+typedef threadgroup short *Lines;
+// Sample `i` of the line of neighbours, taken from the source; a missing one repeats the nearest before it (8.4.4.2.2).
+short source_neighbour(Pixels src, constant FrameParams &p, int2 ctb, int qx, int qy, int n, int i) {
+    int x0 = ctb.x * 16 + qx * 4, y0 = ctb.y * 16 + qy * 4;
+    for (int turn = 0, k = i; turn <= 4 * n; turn++, k = turn <= i ? i - turn : turn) {
+        int x = k < 2 * n ? x0 - 1 : x0 + k - 2 * n - 1, y = k < 2 * n ? y0 + 2 * n - 1 - k : y0 - 1;
+        if (x >= 0 && y >= 0 && x < p.width && y < p.height && decoded_before((x >> 2) - ctb.x * 4, (y >> 2) - ctb.y * 4, qx, qy)) return src[y * p.width + x];
     }
-    if (last < 0) for (int i = 0; i <= 4 * n; i++) e[i] = 128;
+    return 128;
 }
-template <int N> int hadamard(thread const short *d) { // sum of |coefficients| of an NxN block with stride 16, in units of a pixel difference
-    int m[N * N]; for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) m[y * N + x] = d[y * 16 + x];
-    for (int pass = 0; pass < 2; pass++) for (int line = 0; line < N; line++) {
-        int at = pass ? line : line * N, inc = pass ? N : 1;
-        for (int half_ = N / 2; half_ >= 1; half_ /= 2) for (int g = 0; g < N; g += half_ * 2) for (int k = g; k < g + half_; k++) { int a = m[at + k * inc], b = m[at + (k + half_) * inc]; m[at + k * inc] = a + b; m[at + (k + half_) * inc] = a - b; }
-    }
-    int s = 0; for (int i = 0; i < N * N; i++) s += abs(m[i]); return s / (N / 2);
+// One sample of intra_predict(), for luma.
+inline int predicted(Lines e, int mode, int n, int log2n, int dc, int x, int y) {
+    if (mode == INTRA_PLANAR) return ((n - 1 - x) * e[2 * n - 1 - y] + (x + 1) * e[3 * n + 1] + (n - 1 - y) * e[2 * n + 1 + x] + (y + 1) * e[n - 1] + n) >> (log2n + 1);
+    if (mode == INTRA_DC) return x && y ? dc : x ? (e[2 * n + 1 + x] + 3 * dc + 2) >> 2 : y ? (e[2 * n - 1 - y] + 3 * dc + 2) >> 2 : (e[2 * n - 1] + 2 * dc + e[2 * n + 1] + 2) >> 2;
+    bool vertical = mode >= 18; int angle = INTRA_ANGLE[mode], side = vertical ? 1 : -1, a = vertical ? y : x, b = vertical ? x : y, at = (a + 1) * angle, f = at & 31, k = (at >> 5) + 1 + b;
+    if (angle == 0) return b ? e[2 * n + side * k] : clip_pixel(e[2 * n + side] + ((e[2 * n - side * (a + 1)] - e[2 * n]) >> 1));
+    int inverse = angle < 0 ? INTRA_INVERSE[mode - 11] : 0; auto ref = [&](int i) { return int(e[2 * n + side * (i >= 0 ? i : -((i * inverse + 128) >> 8))]); };
+    return ((32 - f) * ref(k) + (f ? f * ref(k + 1) : 0) + 16) >> 5;
 }
-template <int N> uint best_direction(Pixels src, constant FrameParams &p, int2 ctb, int qx, int qy) {
-    short e[4 * N + 1], smooth[4 * N + 1], pred[256], d[256]; source_neighbours(src, p, ctb, qx, qy, N, e); intra_smooth(e, smooth, N);
-    Pixels s = src + (ctb.y * 16 + qy * 4) * p.width + ctb.x * 16 + qx * 4; int best = INT_MAX, mode = INTRA_DC;
-    auto test = [&](int m) {
-        intra_predict(intra_smooths(m, N) ? smooth : e, m, N, true, pred); int c = 0;
-        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) d[y * 16 + x] = short(int(s[y * p.width + x]) - int(pred[y * 16 + x]));
-        if (N == 4) c = hadamard<4>(d); else for (int y = 0; y < N; y += 8) for (int x = 0; x < N; x += 8) c += hadamard<8>(d + y * 16 + x);
-        if (c < best) { best = c; mode = m; }
+inline int4 across_rows(int4 v, uint t, ushort distance) { int4 o = simd_shuffle_xor(v, distance); return t & distance ? o - v : v + o; } // a butterfly between two rows; rows are two threads apart
+template <int N> void best_directions(Pixels src, constant FrameParams &p, int2 ctb, uint t, Lines line, Lines smooth, device uint *out) {
+    const int LENGTH = 4 * N + 1, SIDE = 16 / N, LOG2 = N == 16 ? 4 : N == 8 ? 3 : 2; threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(t); i < LENGTH * SIDE * SIDE; i += 32) { int b = i / LENGTH; line[i] = source_neighbour(src, p, ctb, (b % SIDE) * (N / 4), (b / SIDE) * (N / 4), N, i % LENGTH); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (N > 4) { for (int i = int(t); i < LENGTH * SIDE * SIDE; i += 32) { int k = i % LENGTH; smooth[i] = k == 0 || k == 4 * N ? line[i] : short((line[i - 1] + 2 * line[i] + line[i + 1] + 2) >> 2); } threadgroup_barrier(mem_flags::mem_threadgroup); }
+    int px = int(t & 1) * 8, py = int(t >> 1), row = py % N; int2 block = (py / N) * SIDE + int2(px, px + 4) / N, dc = N, best = INT_MAX, mode = INTRA_DC; // of the left and the right four pixels
+    for (int h = 0; h < 2; h++) { Lines e = line + block[h] * LENGTH; for (int i = 0; i < N; i++) dc[h] += e[2 * N + 1 + i] + e[N + i]; } dc >>= LOG2 + 1;
+    Pixels s = src + (ctb.y * 16 + py) * p.width + ctb.x * 16 + px; int4 left = load4(s), right = load4(s + 4);
+    auto test = [&](int2 m, bool2 valid) {
+        int4 d[2]; for (int h = 0; h < 2; h++) { int one = valid[h] ? m[h] : int(INTRA_DC); Lines e = (intra_smooths(one, N) ? smooth : line) + block[h] * LENGTH; for (int i = 0; i < 4; i++) d[h][i] = (h ? right[i] : left[i]) - predicted(e, one, N, LOG2, dc[h], (px + h * 4 + i) % N, row); }
+        if (N > 4) { int4 a = d[0] + d[1], b = d[0] - d[1]; d[0] = a; d[1] = b; } int2 c; // Hadamard transform of 8x8 or 4x4 along the row, then across the rows
+        for (int h = 0; h < 2; h++) { int4 v = d[h]; v = int4(v.xy + v.zw, v.xy - v.zw); v = int4(v.xz + v.yw, v.xz - v.yw); v = across_rows(v, t, 2); v = across_rows(v, t, 4); if (N > 4) v = across_rows(v, t, 8); c[h] = sum4(abs(v)); }
+        c += simd_shuffle_xor(c, 2); c += simd_shuffle_xor(c, 4); if (N > 4) { c = c.x + c.y; c += simd_shuffle_xor(c, 8); }
+        c /= N > 4 ? 4 : 2; if (N == 16) { c += simd_shuffle_xor(c, 1); c += simd_shuffle_xor(c, 16); }
+        bool2 better = valid && c < best; best = select(best, c, better); mode = select(mode, m, better);
     };
-    test(INTRA_PLANAR); test(INTRA_DC); for (int m = 2; m < INTRA_MODES; m += 4) test(m);
-    if (mode > INTRA_DC) for (int step = 2; step >= 1; step--) { int c = mode; if (c - step >= 2) test(c - step); if (c + step < INTRA_MODES) test(c + step); }
-    else { test(INTRA_HORIZONTAL - 2); test(INTRA_VERTICAL - 2); } // the exact axes are not multiples of four away from 2
-    if (mode != INTRA_HORIZONTAL) test(INTRA_HORIZONTAL); if (mode != INTRA_VERTICAL) test(INTRA_VERTICAL);
-    return uint(best) << 6 | uint(mode);
+    test(INTRA_PLANAR, true); test(INTRA_DC, true); for (int m = 2; m < INTRA_MODES; m += 4) test(m, true);
+    bool2 angular = mode > int(INTRA_DC); int2 c = mode; test(select(int2(INTRA_HORIZONTAL - 2), c - 2, angular), !angular || c - 2 >= 2); test(select(int2(INTRA_VERTICAL - 2), c + 2, angular), !angular || c + 2 < int(INTRA_MODES)); // the exact axes are not multiples of four away from 2
+    c = mode; test(c - 1, angular && c - 1 >= 2); test(c + 1, angular && c + 1 < int(INTRA_MODES)); test(INTRA_HORIZONTAL, true); test(INTRA_VERTICAL, true);
+    if (row == 0) for (int h = 0; h < 2; h++) if ((px + h * 4) % N == 0) out[block[h]] = uint(best[h]) << 6 | uint(mode[h]);
 }
-kernel void choose_intra(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(1)]], device uint *choice [[buffer(11)]], uint2 id [[thread_position_in_grid]]) {
+kernel void choose_intra(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(1)]], device uint *choice [[buffer(11)]], uint2 id [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                         Lines line [[threadgroup(0)]], Lines smooth [[threadgroup(1)]]) {
     device uint *out = choice + (int(id.y) * p.mbw + int(id.x)) * CHOICES_PER_CTB; int2 ctb = int2(id);
-    out[CHOICE_16] = best_direction<16>(src, p, ctb, 0, 0); for (int q = 0; q < 4; q++) out[CHOICE_8 + q] = best_direction<8>(src, p, ctb, (q & 1) * 2, (q >> 1) * 2);
-    for (int b = 0; b < 16; b++) out[CHOICE_4 + b] = best_direction<4>(src, p, ctb, b & 3, b >> 2);
+    best_directions<16>(src, p, ctb, t, line, smooth, out + CHOICE_16); best_directions<8>(src, p, ctb, t, line, smooth, out + CHOICE_8); best_directions<4>(src, p, ctb, t, line, smooth, out + CHOICE_4);
 }
 kernel void prepare_intra(constant FrameParams &frame [[buffer(0)]], Pixels src [[buffer(1)]], device Macroblock *mbs [[buffer(4)]], device const Macroblock *prev [[buffer(8)]], Pixels before [[buffer(12)]],
                           uint2 id [[thread_position_in_grid]]) {

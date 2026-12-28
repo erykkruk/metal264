@@ -128,8 +128,8 @@ static void encode_picture(m264_encoder *e, id<MTLComputeCommandEncoder> c) {
     for (int i = 0; i < 12; i++) if (bind[i]) [c setBuffer:bind[i] offset:0 atIndex:NSUInteger(i + 1)];
     [c setBytes:&p length:sizeof p atIndex:0]; MTLSize group = MTLSizeMake(32, 1, 1), one = MTLSizeMake(1, 1, 1);
     if (e->idr) {
-        NSUInteger blocks = e->hevc ? 1 : 4; // threads per macroblock, each way
-        [c setComputePipelineState:g.choose_intra]; if (e->vp8) [c dispatchThreadgroups:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:group]; else [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw) * blocks, NSUInteger(e->mbh) * blocks, 1) threadsPerThreadgroup:e->hevc ? MTLSizeMake(8, 4, 1) : MTLSizeMake(32, 4, 1)];
+        if (e->hevc) for (NSUInteger i = 0; i < 2; i++) [c setThreadgroupMemoryLength:16 * 17 * 2 atIndex:i]; // the neighbours of sixteen 4x4 blocks are the most
+        [c setComputePipelineState:g.choose_intra]; if (e->cavlc) [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw) * 4, NSUInteger(e->mbh) * 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)]; else [c dispatchThreadgroups:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:group];
         [c setComputePipelineState:g.prepare_intra]; [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
         return;
     }
