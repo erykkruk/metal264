@@ -8,15 +8,16 @@ You need an Apple silicon Mac, the Xcode command line tools and ffmpeg (`brew in
 
 ```bash
 make && make test
+tests/run.sh 1 5        # only the first five sources; ranges can run side by side
 ```
 
 Read [docs/architecture.md](docs/architecture.md) first. It is short and says where everything is.
 
 ## The one rule
 
-**The picture a decoder shows must equal the picture the encoder reconstructed, byte for byte.** If they differ, the error grows with every frame. `make test` checks this with ffmpeg on 13 difficult sources. A change that breaks it cannot be merged, however fast it is.
+**The picture a decoder shows must equal the picture the encoder reconstructed, byte for byte.** If they differ, the error grows with every frame. `make test` checks this with ffmpeg on 21 difficult sources, each in every codec it suits. A change that breaks it cannot be merged, however fast it is.
 
-If you touch `src/kernels.metal` or `src/metal264.mm`, also run `make validate`. It repeats the tests under Metal's API and shader validation, which reports reads and writes outside a buffer that otherwise go unnoticed. Run it on a real Mac: on GitHub's virtual machines it fails for a reason we have not found yet, so CI does not run it.
+If you touch a `.metal` file or `src/metal264.mm`, also run `make validate`. It repeats the tests under Metal's API and shader validation, which reports reads and writes outside a buffer that otherwise go unnoticed. Run it on a real Mac: on GitHub's virtual machines it fails for a reason we have not found yet, so CI does not run it.
 
 ## Measuring a change
 
@@ -43,7 +44,7 @@ build/quality clip.nv12 out.nv12 1920 1080                   # PSNR and SSIM
 
 ## Where code may come from
 
-This project is MIT. **Do not copy or translate code from x264, cu264 or any other GPL project.** Reading them for ideas is fine; describe the idea in the pull request and write it yourself from the specification. The [H.264 specification](https://www.itu.int/rec/T-REC-H.264) is a free download.
+This project is MIT. **Do not copy or translate code from x264, cu264 or any other GPL project.** Reading them for ideas is fine; describe the idea in the pull request and write it yourself from the specification. The specifications are free downloads: [H.264](https://www.itu.int/rec/T-REC-H.264), [H.265](https://www.itu.int/rec/T-REC-H.265), [VP8](https://www.rfc-editor.org/rfc/rfc6386).
 
 By opening a pull request you agree that your contribution is released under the MIT license.
 
