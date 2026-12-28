@@ -21,4 +21,5 @@ for e in KINDS:
     a = run(e, ""); assert len(a) == 120 and keys(a) == [0], (e, keys(a)); assert all(y[2] > x[2] for x, y in zip(a, a[1:]))
     assert keys(run(e, "max-keyframe-interval=30")) == [0, 30, 60, 90], e
     k = keys(run(e, "", ask)); assert len(k) == 2 and k[1] >= 39, (e, k)
+    k = keys(run(e, "max-keyframe-interval=30", ask)); assert k[:2] == [0, 30] and 39 <= k[2] < 60 and k[3] == k[2] + 30, (e, k) # a requested one starts the count again
     print(f"ok   {e}: frames, timestamps, keyframe interval and requested keyframes")

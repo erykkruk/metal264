@@ -73,7 +73,7 @@ ffmpeg -r 30 -i out.h264 -c copy out.mp4
 | `--qp N` | constant quantizer 18 to 51 instead of a bitrate |
 | `--fps N` | frame rate, default 30 |
 | `--aq X` | adaptive quantization: 0 is off, default 0.3, higher favours flat areas |
-| `--keyint N` | keyframe every N frames; default is only the first |
+| `--keyint N` | keyframe N frames after the last one; default is only the first |
 | `--no-deblock` | turn the in-loop filter off |
 | `--recon file` | also write the reconstructed picture |
 

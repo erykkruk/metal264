@@ -7,6 +7,7 @@
 - GStreamer elements `metal265enc` and `metalvp8enc` next to `metal264enc`.
 - H.264 takes half the GPU time at slightly better quality: 32 threads share a macroblock instead of one thread each.
 - `m264_prepare` compiles the kernels early; the GStreamer elements do it on the way to READY. Processes that start together take turns, so none compiles again what macOS already has: of twelve, the slowest now takes 0.3 s instead of 1.3 s.
+- The keyframe interval counts from the last keyframe, a requested one included. Before, a muxer that asks for keyframes itself got two in a row.
 - Every test source runs through every codec, and VP8 is read back by two decoders.
 - **Changed:** `m264_config` starts with the new field `codec`, so recompile your code.
 

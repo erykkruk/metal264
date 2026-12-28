@@ -94,7 +94,7 @@ const Context &context(m264_codec codec) {
 }
 }
 struct m264_encoder {
-    m264_config cfg; int mbw, mbh, w, h, cur = 0, frame_num = 0, idr_id = 0; int64_t frames = 0;
+    m264_config cfg; int mbw, mbh, w, h, cur = 0, frame_num = 0, idr_id = 0; int64_t frames = 0; int since_key = 0; // frames since the last keyframe, that one included
     id<MTLCommandQueue> queue; id<MTLBuffer> source[2], rec[2], mbs[2], coefs, count, list, indirect, choice; std::unique_ptr<Cavlc> cavlc; std::unique_ptr<Hevc> hevc; std::vector<HevcIntra> intra; std::unique_ptr<Vp8> vp8; std::vector<Vp8Intra> vp8_intra; RateControl rc; int map_age = 0; bool update_map = false;
     id<MTLCommandBuffer> pending = nil, filtering = nil; bool idr = false; int qp = 0;
 };
@@ -165,7 +165,7 @@ static void filter_picture(m264_encoder *e, int cur) {
     [c endEncoding]; [cb commit]; e->filtering = cb;
 }
 static void begin(m264_encoder *e, int force) {
-    e->idr = !e->frames || force || (e->cfg.keyframe_interval && e->frames % e->cfg.keyframe_interval == 0);
+    e->idr = !e->frames || force || (e->cfg.keyframe_interval && e->since_key >= e->cfg.keyframe_interval);
     e->qp = e->cfg.fixed_qp ? e->cfg.fixed_qp : e->rc.pick(e->idr);
     e->update_map = e->idr || ++e->map_age >= VP8_MAP_FRAMES; if (e->update_map) e->map_age = 0;
 }
@@ -220,7 +220,7 @@ int m264_receive(m264_encoder *e, m264_packet *pkt) {
         }
         double t = now_ms(); if (e->cfg.deblock && e->hevc) filter_picture(e, cur); else if (e->cfg.deblock && e->vp8) filter_vp8((uint8_t *)e->rec[cur].contents, mbs, e->qp, e->mbw, e->mbh, e->idr); else if (e->cfg.deblock) deblock_picture((uint8_t *)e->rec[cur].contents, mbs, e->mbw, e->mbh, CHROMA_QP);
         if (e->vp8) e->vp8->commit();
-        e->frame_num++; e->frames++; e->cur = cur; e->rc.done(e->idr, e->qp, double(out->size()) * 8);
+        e->frame_num++; e->frames++; e->since_key = e->idr ? 1 : e->since_key + 1; e->cur = cur; e->rc.done(e->idr, e->qp, double(out->size()) * 8);
         if (pkt) *pkt = {out->data(), out->size(), e->idr, e->qp, gpu, cpu + now_ms() - t};
         return 0;
     }
