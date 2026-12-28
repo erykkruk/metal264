@@ -2,12 +2,12 @@
 // or four 8x8 transforms. SPDX-License-Identifier: MIT
 // How Macroblock is used here: mode = transform split, nonzero = coded 4x4 luma blocks, modes[0] = coded chroma
 // quadrants (Cb in bits 0-3, Cr in 4-7), modes[1] = the QP of every 8x8 block, filled in by the CPU.
-constant float INTER_ROUND = 0.25; // the rounding offset of quantization
+constant float INTER_ROUND = 0.3; // the rounding offset of quantization
 // What the entropy coder needs, roughly, for the choices between coding and dropping.
-constant float BITS_ONE = 3.5, BITS_MORE = 4.5, BITS_FAR = 1.5, BITS_GROUP = 3.5, BITS_BLOCK = 3.0, BITS_SPLIT = 2.0;
-constant float LAMBDA_SQUARES = 0.6, LAMBDA_SUMS = 1.0; // the price of a bit in squared and in absolute differences, at QP 12
-constant float SAME_BLOCK = 2.0, SAME_LOW = 14.0, SAME_LOW_CHROMA = 7.0; // below these many steps a difference is not coded
-constant float STILL_ENOUGH = 1.0; // a mean difference with which no search is started
+constant float BITS_ONE = 3.2, BITS_MORE = 3.5, BITS_FAR = 2.0, BITS_GROUP = 4.3, BITS_BLOCK = 6.7, BITS_SPLIT = 3.0;
+constant float LAMBDA_SQUARES = 0.8, LAMBDA_SUMS = 1.4; // the price of a bit in squared and in absolute differences, at QP 12
+constant float SAME_BLOCK = 2.9, SAME_LOW = 19.0, SAME_LOW_CHROMA = 10.0; // below these many steps a difference is not coded
+constant float STILL_ENOUGH = 1.8; // a mean difference with which no search is started
 constant int SPARE = 5, REACH = 2048; // samples around a block that interpolation may read; the longest vector
 inline FrameParams with_qp(FrameParams p, int qp) { p.qp = qp; p.qpc = HEVC_CHROMA_QP[qp]; p.lambda = max(1, int(rint(LAMBDA_SUMS * exp2(float(qp - 12) / 6)))); return p; }
 inline float step_of(int qp) { return exp2(float(qp - 4) / 6); }
