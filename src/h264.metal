@@ -1,41 +1,14 @@
-// metal264 kernels, written from ITU-T H.264. SPDX-License-Identifier: MIT
+// H.264 kernels, written from ITU-T H.264. SPDX-License-Identifier: MIT
 constant int QUANT[6][3] = {{13107,5243,8066},{11916,4660,7490},{10082,4194,6554},{9362,3647,5825},{8192,3355,5243},{7282,2893,4559}};
 constant int DEQUANT[6][3] = {{10,16,13},{11,18,14},{13,20,16},{14,23,18},{16,25,20},{18,29,23}};
 constant int POS_CLASS[16] = {0,2,0,2, 2,1,2,1, 0,2,0,2, 2,1,2,1};
 constant int ZIGZAG[16] = {0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15};
-constant float AQ_NEUTRAL = 14.5, AQ_RANGE = 6; constant int MIN_MB_QP = 14, STILL_NOISE = 2, STILL_FRAMES = 30;
 constant int MAX_LEVEL = 2000; // keeps CAVLC level_prefix <= 15, as Baseline requires
-
-typedef device const uchar *Pixels;
-inline int4 load4(Pixels p) { return int4(*(device const packed_uchar4 *)p); }
-inline void store4(device uchar *p, int4 v) { *(device packed_uchar4 *)p = packed_uchar4(uchar4(clamp(v, 0, 255))); }
-inline int sum4(int4 v) { return v.x + v.y + v.z + v.w; }
 
 // ---- Quantizer per macroblock. ----
 constant uchar CHROMA_QP[52] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39};
 inline FrameParams with_qp(FrameParams p, int qp) { p.qp = qp; p.qpc = CHROMA_QP[qp]; p.lambda = max(1, int(rint(exp2(float(qp - 12) / 6)))); return p; }
-// Errors show in flat areas and hide in busy ones, so the quantizer follows the log of the variance.
-//
-// Content that has stood still will probably stand still for a while, and every coming frame is copied from this
-// one. x264 finds such places by looking ahead (macroblock tree); without a delay the past has to do.
-inline int still_count(FrameParams p, Pixels luma, Pixels before, int count) {
-    int4 most = 0; for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x += 4) most = max(most, abs(load4(luma + y * p.width + x) - load4(before + y * p.width + x)));
-    return max(max(most.x, most.y), max(most.z, most.w)) <= STILL_NOISE ? min(count + 1, STILL_FRAMES) : 0;
-}
-inline int adaptive_qp(FrameParams p, Pixels luma, int still) {
-    float calm = p.still * log2(1.0f + float(still));
-    if (p.aq <= 0) return clamp(p.qp - int(rint(calm)), MIN_MB_QP, 51);
-    int sum = 0, squares = 0;
-    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x += 4) { int4 v = load4(luma + y * p.width + x); sum += sum4(v); squares += sum4(v * v); }
-    float energy = float(squares) - float(sum) * float(sum) / 256;
-    return clamp(p.qp + int(rint(clamp(p.aq * (log2(max(energy, 1.0f)) - AQ_NEUTRAL), -AQ_RANGE, AQ_RANGE) - calm)), MIN_MB_QP, 51);
-}
-
 // ---- 4x4 transform. A block is four rows of int4. ----
-inline void transpose4(thread int4 *m) {
-    int4 a = m[0], b = m[1], c = m[2], d = m[3];
-    m[0] = int4(a.x,b.x,c.x,d.x); m[1] = int4(a.y,b.y,c.y,d.y); m[2] = int4(a.z,b.z,c.z,d.z); m[3] = int4(a.w,b.w,c.w,d.w);
-}
 inline void forward_pass(thread int4 *m) {
     int4 a = m[0] + m[3], b = m[1] + m[2], c = m[1] - m[2], d = m[0] - m[3];
     m[0] = a + b; m[1] = 2 * d + c; m[2] = a - b; m[3] = d - 2 * c;
@@ -167,8 +140,6 @@ inline Predictor predictor(Pixels planes, int n, int st, int2 pos, int2 f) {
     return {planes + a.x * n + a.z * st + a.y + o, planes + b.x * n + b.z * st + b.y + o};
 }
 inline int4 predict4(Predictor p, int o) { return avg(load4(p.a + o), load4(p.b + o)); }
-inline int mv_bits(int2 d) { uint2 u = uint2(abs(d)) * 2 + 1; return 2 * int(64 - clz(u.x) - clz(u.y)) - 2; }
-
 struct Search { Pixels src, planes; int st, w, h, x, y, lambda; int2 pmv, best; int cost; };
 void try_mv(thread Search &s, int2 mv) {
     int2 i = mv >> 2, f = mv & 3, pos = int2(s.x, s.y) + i;
@@ -254,7 +225,7 @@ int predict_4x4(int mode, thread const int *e, bool left, bool top, int x, int y
 }
 // Mode choice for every 4x4 block at once. It looks at the source picture instead of the reconstruction, which
 // is not there yet; that is what lets the whole picture run in parallel. Result: cost << 4 | mode.
-kernel void choose_intra4(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(1)]], device uint *choice [[buffer(11)]], uint2 id [[thread_position_in_grid]]) {
+kernel void choose_intra(constant FrameParams &p [[buffer(0)]], Pixels src [[buffer(1)]], device uint *choice [[buffer(11)]], uint2 id [[thread_position_in_grid]]) {
     int st = p.width, bx = int(id.x), by = int(id.y), x0 = bx * 4, y0 = by * 4; bool l = bx > 0, t = by > 0; Pixels s = src + y0 * st + x0; int e[13];
     int in = (by & 3) * 4 + (bx & 3); bool outside = in == 3; const uint NO_RIGHT = 1u << 3 | 1u << 5 | 1u << 7 | 1u << 11 | 1u << 13 | 1u << 15; // raster blocks whose upper right is coded later
     bool has_right = t && !((NO_RIGHT >> in) & 1) && x0 + 7 < st;
@@ -275,21 +246,4 @@ kernel void prepare_intra(constant FrameParams &frame [[buffer(0)]], Pixels src 
                           uint2 id [[thread_position_in_grid]]) {
     int ls = int(id.y) * 16 * frame.width + int(id.x) * 16; uint mb = id.y * uint(frame.mbw) + id.x; int still = still_count(frame, src + ls, before + ls, prev[mb].still_frames);
     Macroblock m = {}; m.still_frames = uchar(still); m.qp = uchar(adaptive_qp(frame, src + ls, still)); mbs[mb] = m;
-}
-
-// ---- Input from an IOSurface: read on the GPU, extended to whole macroblocks, one 2x2 block per thread. ----
-kernel void stage_nv12(constant FrameParams &p [[buffer(0)]], device uchar *out [[buffer(1)]], texture2d<uint, access::read> luma [[texture(0)]], texture2d<uint, access::read> chroma [[texture(1)]],
-                       uint2 id [[thread_position_in_grid]]) {
-    int2 at = int2(id) * 2, last = int2(p.source_width, p.source_height) - 1;
-    for (int i = 0; i < 4; i++) { int2 q = at + int2(i & 1, i >> 1); out[q.y * p.width + q.x] = uchar(luma.read(uint2(min(q, last))).r); }
-    uint2 c = chroma.read(uint2(min(int2(id), last / 2))).rg; device uchar *uv = out + p.width * p.height + int(id.y) * p.width + int(id.x) * 2; uv[0] = uchar(c.x); uv[1] = uchar(c.y);
-}
-kernel void stage_bgra(constant FrameParams &p [[buffer(0)]], device uchar *out [[buffer(1)]], texture2d<float, access::read> image [[texture(0)]], uint2 id [[thread_position_in_grid]]) {
-    int2 at = int2(id) * 2, last = int2(p.source_width, p.source_height) - 1; float3 mean = 0; const float3 weights = float3(0.2126, 0.7152, 0.0722); // BT.709
-    for (int i = 0; i < 4; i++) {
-        int2 q = at + int2(i & 1, i >> 1); float3 c = image.read(uint2(min(q, last))).rgb; mean += c * 0.25;
-        out[q.y * p.width + q.x] = uchar(rint(16 + 219 * dot(c, weights)));
-    }
-    float y = dot(mean, weights); device uchar *uv = out + p.width * p.height + int(id.y) * p.width + int(id.x) * 2;
-    uv[0] = uchar(rint(128 + 224 * (mean.b - y) / 1.8556)); uv[1] = uchar(rint(128 + 224 * (mean.r - y) / 1.5748));
 }
