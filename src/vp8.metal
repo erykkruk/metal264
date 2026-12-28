@@ -1,11 +1,11 @@
 // VP8 kernels, written from RFC 6386. SPDX-License-Identifier: MIT
 // How Macroblock is used here: mode = segment, nonzero = coded luma blocks in raster order, modes[0] = coded chroma
 // blocks (U in bits 0-3, V in 4-7) and the block of luma averages (bit 8).
-constant float INTER_ROUND = 0.3, AVERAGE_ROUND = 0.35; // the rounding offset of quantization, and that of the averages
-constant float BITS_ONE = 3.5, BITS_MORE = 4.5, BITS_FAR = 1.0, BITS_BLOCK = 1.5, BITS_AVERAGES = 1.0; // roughly what the entropy coder needs
-constant float LAMBDA_SQUARES = 0.6, LAMBDA_SUMS = 1.0; // the price of a bit in squared and in absolute differences, at QP 12
-constant float SAME_BLOCK = 2.0, SAME_LOW = 14.0, SAME_LOW_CHROMA = 7.0; // below these many steps a difference is not coded
-constant float STILL_ENOUGH = 1.0; // a mean difference with which no search is started
+constant float INTER_ROUND = 0.25, AVERAGE_ROUND = 0.42; // the rounding offset of quantization, and that of the averages
+constant float BITS_ONE = 4.5, BITS_MORE = 4.5, BITS_FAR = 1.8, BITS_BLOCK = 2.7, BITS_AVERAGES = 0.5; // roughly what the entropy coder needs
+constant float LAMBDA_SQUARES = 0.78, LAMBDA_SUMS = 1.0; // the price of a bit in squared and in absolute differences, at QP 12
+constant float SAME_BLOCK = 2.0, SAME_LOW = 16.0, SAME_LOW_CHROMA = 7.0; // below these many steps a difference is not coded
+constant float STILL_ENOUGH = 1.6; // a mean difference with which no search is started
 constant int SPARE = 4, REACH = 124; // samples around a block that interpolation may read; the longest vector, so that a difference of two fits the bitstream
 inline FrameParams with_qp(FrameParams p, int qp) { p.qp = qp; p.lambda = max(1, int(rint(LAMBDA_SUMS * exp2(float(qp - 12) / 6)))); return p; }
 inline float rd_lambda(int qp) { return LAMBDA_SQUARES * exp2(float(qp - 12) / 3); }

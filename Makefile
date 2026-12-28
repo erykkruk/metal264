@@ -32,7 +32,7 @@ build/vtbench: tools/vtbench.swift
 build/api_test: tests/api.mm build/libmetal264.a
 	$(CXX) $(CXXFLAGS) $< build/libmetal264.a $(LIBS) -o $@
 tools: build/quality build/vtbench
-build/libgstmetal264.dylib: plugins/gstreamer/gstmetal264enc.cpp build/libmetal264.a
+build/libgstmetal264.dylib: plugins/gstreamer/gstmetal264.cpp build/libmetal264.a
 	$(CXX) $(CXXFLAGS) -dynamiclib $< build/libmetal264.a $$(pkg-config --cflags --libs gstreamer-video-1.0) $(LIBS) -o $@
 gstreamer: build/libgstmetal264.dylib
 test: build/metal264 build/api_test
