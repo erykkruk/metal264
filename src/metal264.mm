@@ -13,6 +13,11 @@
 #include "vp8.h"
 #include "vp8_common.h"
 #include "vp8_kernels.h"
+#include <mutex>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -20,7 +25,7 @@
 #include <memory>
 #include <string>
 namespace {
-const int MIN_QP = 18, MAX_QP = 51, FIRST_QP = 28, KEYFRAME_QP_BONUS = 8, MAX_QP_STEP = 4, REGULAR_KEYFRAMES_S = 4, MAX_TRIES = 4;
+const int MIN_QP = 18, MAX_QP = 51, FIRST_QP = 28, KEYFRAME_QP_BONUS = 8, MAX_QP_STEP = 4, REGULAR_KEYFRAMES_S = 4, MAX_TRIES = 4, MAX_TURN_WAIT_MS = 5000;
 const double MAX_FRAME_BUDGETS = 6, MAX_KEYFRAME_BUDGETS = 10, MAX_REGULAR_KEYFRAME_BUDGETS = 20, KEYFRAME_MARGIN = 0.9; // a larger frame than this many average ones stalls a viewer on a constant-rate link
 const int VP8_MAP_FRAMES = 15; // how often VP8 sends which macroblock has which quantizer
 const float DEFAULT_AQ = 0.3f, DEFAULT_STILL = 1.0f;
@@ -58,6 +63,17 @@ struct RateControl {
     }
 };
 
+// macOS keeps compiled kernels, but a process that asks while another one does is turned away and compiles them again,
+// for up to a second. So processes take turns; with the kernels in the cache a turn takes 2 ms.
+struct Turn {
+    int file = -1;
+    Turn() {
+        char dir[PATH_MAX]; if (!confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof dir)) return;
+        file = open((std::string(dir) + "metal264.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600); if (file < 0) return;
+        for (int waited = 0; flock(file, LOCK_EX | LOCK_NB) && waited < MAX_TURN_WAIT_MS; waited++) usleep(1000); // never for ever: without the turn it is only slower
+    }
+    ~Turn() { if (file >= 0) close(file); }
+};
 // The device and the compiled kernels of one codec, shared by every encoder in the process.
 struct Context {
     id<MTLDevice> dev = nil; id<MTLComputePipelineState> classify, args, inter, choose_intra, prepare_intra, filter_vertical, filter_horizontal, stage_nv12, stage_bgra; std::string error;
@@ -83,7 +99,7 @@ struct m264_encoder {
     id<MTLCommandBuffer> pending = nil, filtering = nil; bool idr = false; int qp = 0;
 };
 void m264_default_config(m264_config *c) { *c = {M264_H264, 1920, 1080, 30, 4500, 0, 1, 0, DEFAULT_AQ, DEFAULT_STILL, 0}; }
-m264_encoder *m264_create(const m264_config *cfg, char *error, size_t error_size) {
+static m264_encoder *create(const m264_config *cfg, char *error, size_t error_size) {
     auto fail = [&](const char *why) -> m264_encoder * { if (error && error_size) snprintf(error, error_size, "%s", why); return nullptr; };
     if (cfg->width < 32 || cfg->height < 32 || cfg->width > 4096 || cfg->height > 2304 || (cfg->width | cfg->height) & 1) return fail("unsupported size");
     if (cfg->codec != M264_H264 && cfg->codec != M264_HEVC && cfg->codec != M264_VP8) return fail("unsupported codec");
@@ -211,3 +227,16 @@ int m264_receive(m264_encoder *e, m264_packet *pkt) {
 }
 int m264_encode_nv12(m264_encoder *e, const uint8_t *y, size_t ys, const uint8_t *uv, size_t uvs, int force, m264_packet *pkt) { return m264_submit_nv12(e, y, ys, uv, uvs, force) ? -1 : m264_receive(e, pkt); }
 int m264_encode_pixel_buffer(m264_encoder *e, CVPixelBufferRef pixels, int force, m264_packet *pkt) { return m264_submit_pixel_buffer(e, pixels, force) ? -1 : m264_receive(e, pkt); }
+// The driver looks up kernels of its own when a program encodes for the first time. Two tiny pictures inside the turn
+// make it do that here as well.
+int m264_prepare(m264_codec codec, char *error, size_t error_size) {
+    if (codec != M264_H264 && codec != M264_HEVC && codec != M264_VP8) { if (error && error_size) snprintf(error, error_size, "unknown codec"); return -1; }
+    static std::once_flag once[3]; std::call_once(once[codec], [&] {
+        Turn turn; m264_config c; m264_default_config(&c); c.codec = codec; c.width = c.height = 32; std::vector<uint8_t> grey(32 * 48, 128); m264_encoder *e = create(&c, nullptr, 0); if (!e) return;
+        for (int i = 0; i < 2; i++) { grey[size_t(i)] = 200; m264_encode_nv12(e, grey.data(), 32, grey.data() + 32 * 32, 32, 0, nullptr); } m264_destroy(e);
+    });
+    const std::string &problem = context(codec).error; if (problem.empty()) return 0;
+    if (error && error_size) snprintf(error, error_size, "%s", problem.c_str());
+    return -1;
+}
+m264_encoder *m264_create(const m264_config *cfg, char *error, size_t error_size) { return m264_prepare(cfg->codec, error, error_size) ? nullptr : create(cfg, error, error_size); }

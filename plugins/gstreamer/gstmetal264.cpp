@@ -28,6 +28,10 @@ static void close_encoder(Metal264Enc *self) {
     self->input = nullptr;
 }
 static gboolean stop(GstVideoEncoder *base) { close_encoder(SELF(base)); return TRUE; }
+static gboolean open_element(GstVideoEncoder *base) { // NULL to READY: a pipeline that is made early compiles early
+    char error[256] = ""; if (!m264_prepare(CODEC(base), error, sizeof error)) return TRUE;
+    GST_ELEMENT_ERROR(base, LIBRARY, INIT, ("metal264 cannot start"), ("%s", error)); return FALSE;
+}
 static gboolean set_format(GstVideoEncoder *base, GstVideoCodecState *state) {
     Metal264Enc *self = SELF(base); close_encoder(self);
     m264_config config; m264_default_config(&config); config.codec = CODEC(self); config.width = GST_VIDEO_INFO_WIDTH(&state->info); config.height = GST_VIDEO_INFO_HEIGHT(&state->info);
@@ -73,7 +77,7 @@ static void get_property(GObject *o, guint id, GValue *value, GParamSpec *spec) 
 static void class_init(gpointer klass, gpointer data) {
     const Kind *kind = static_cast<const Kind *>(data); static_cast<Metal264EncClass *>(klass)->codec = kind->codec; parent_class = static_cast<GstVideoEncoderClass *>(g_type_class_peek_parent(klass));
     GObjectClass *object = G_OBJECT_CLASS(klass); GstElementClass *element = GST_ELEMENT_CLASS(klass); GstVideoEncoderClass *encoder = GST_VIDEO_ENCODER_CLASS(klass);
-    object->set_property = set_property; object->get_property = get_property; encoder->set_format = set_format; encoder->handle_frame = handle_frame; encoder->stop = stop;
+    object->set_property = set_property; object->get_property = get_property; encoder->open = open_element; encoder->set_format = set_format; encoder->handle_frame = handle_frame; encoder->stop = stop;
     GParamFlags live = GParamFlags(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_PLAYING), ready = GParamFlags(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
     g_object_class_install_property(object, PROP_BITRATE, g_param_spec_uint("bitrate", "Bitrate", "Target bitrate in kbit/s", MIN_BITRATE_KBPS, MAX_BITRATE_KBPS, DEFAULT_BITRATE_KBPS, live));
     g_object_class_install_property(object, PROP_KEYFRAME_INTERVAL, g_param_spec_uint("max-keyframe-interval", "Keyframe interval", "Frames between keyframes, 0 = only when asked", 0, G_MAXINT, 0, ready));

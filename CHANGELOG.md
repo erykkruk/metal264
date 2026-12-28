@@ -6,6 +6,7 @@
 - **VP8** (`M264_VP8`, `--vp8`): the picture work on the GPU. The CPU half is portable C++ with the same bytes on ARM and x86-64.
 - GStreamer elements `metal265enc` and `metalvp8enc` next to `metal264enc`.
 - H.264 takes half the GPU time at slightly better quality: 32 threads share a macroblock instead of one thread each.
+- `m264_prepare` compiles the kernels early; the GStreamer elements do it on the way to READY. Processes that start together take turns, so none compiles again what macOS already has: of twelve, the slowest now takes 0.3 s instead of 1.3 s.
 - Every test source runs through every codec, and VP8 is read back by two decoders.
 - **Changed:** `m264_config` starts with the new field `codec`, so recompile your code.
 

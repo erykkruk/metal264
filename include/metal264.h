@@ -39,6 +39,9 @@ typedef struct {
 } m264_packet;
 
 void m264_default_config(m264_config *config);
+/* Optional: compiles the kernels of a codec now, so that the first m264_create() does not have to. Up to a second when
+   a program runs for the first time, milliseconds later. 0 on success, -1 on failure. Any thread. */
+int m264_prepare(m264_codec codec, char *error, size_t error_size);
 /* NULL on failure; the reason goes to `error` when given. */
 m264_encoder *m264_create(const m264_config *config, char *error, size_t error_size);
 void m264_destroy(m264_encoder *encoder);
