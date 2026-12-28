@@ -14,6 +14,13 @@ const double SIDE_BITS_16 = 6, SIDE_BITS_8 = 7, SIDE_BITS_4 = 22; // what direct
 struct Plane { uint8_t *rec; const uint8_t *src; int stride, px, unit; }; // px: distance of two samples of the plane; unit: samples in 4 luma samples
 struct Block { int ctbx, ctby, qx, qy, n; }; // position in 4x4 luma blocks inside the CTB, size in samples of its plane
 
+struct Prices { // of levels, looked up instead of computed
+    float lambda[52], more[64], first[3][16][16];
+    Prices() {
+        for (int q = 0; q < 52; q++) lambda[q] = float(LAMBDA * std::exp2((q - 12) / 3.0)); for (int l = 0; l < 64; l++) more[l] = l > 1 ? float(BITS_MORE - BITS_ONE + 2 * std::log2(l)) : 0;
+        for (int s = 0; s < 3; s++) for (int v = 0; v < 16; v++) for (int k = 0; k < 16; k++) first[s][v][k] = float(BITS_ONE + BITS_FAR * (k + v) / (4 << s));
+    }
+} const PRICES;
 // ---- Transforms over whole rows: V is a row of N 32-bit values, and the symmetry of the matrix is taken out. ----
 typedef int32_t V4 __attribute__((vector_size(16))); typedef int32_t V8 __attribute__((vector_size(32))); typedef int32_t V16 __attribute__((vector_size(64)));
 template <int N> struct Row; template <> struct Row<4> { typedef V4 V; }; template <> struct Row<8> { typedef V8 V; }; template <> struct Row<16> { typedef V16 V; };
@@ -49,18 +56,27 @@ template <int N> bool code(int16_t *res, int16_t *levels, int stride, int qp, bo
     transpose(x, N); if (sine) forward_sine(x); else forward(x, N);
     for (V &v : x) v = (v + (1 << s2 >> 1)) >> s2;
     transpose(x, N); const int scale = HEVC_QUANT[qp % 6], mul = HEVC_DEQUANT[qp % 6] << (qp / 6); const uint32_t offset = uint32_t(double(uint64_t(1) << qbits) * INTRA_ROUND); int rows = 0;
-    int32_t *c = (int32_t *)x, l[N * N];
-    for (int v = 0; v < N; v++) { V sign = x[v] >> 31, a = (x[v] ^ sign) - sign; U q = (__builtin_convertvector(a, U) * uint32_t(scale) + offset) >> qbits; V lv = __builtin_convertvector(q, V); memcpy(l + v * N, &lv, sizeof lv); }
-    const double step = double(mul) / (1 << s1), lambda = LAMBDA * std::exp2((qp - 12) / 3.0) * double(1 << (7 - log2n)) * double(1 << (7 - log2n)); double total_won = 0, total_paid = BITS_BLOCK;
-    for (int gy = 0; gy < N; gy += 4) for (int gx = 0; gx < N; gx += 4) {
-        double won = 0, paid = BITS_GROUP; bool any = false;
-        for (int v = gy; v < gy + 4; v++) for (int k = gx; k < gx + 4; k++) if (int q = l[v * N + k]) { double a = std::abs(c[v * N + k]), d = a - q * step; won += a * a - d * d; paid += (q == 1 ? BITS_ONE : BITS_MORE + 2 * std::log2(q)) + BITS_FAR * (k + v) / N; any = true; }
-        if (!any) continue;
-        if (won < lambda * paid) for (int v = gy; v < gy + 4; v++) for (int k = gx; k < gx + 4; k++) l[v * N + k] = 0; else { total_won += won; total_paid += paid; }
+    V l[N]; typedef float F __attribute__((vector_size(N * 4))); const float step = float(mul) / float(1 << s1); const float lambda = PRICES.lambda[qp] * float(1 << (14 - 2 * log2n)); float total_won = 0, total_paid = float(BITS_BLOCK); bool any = false;
+    for (int gy = 0; gy < N; gy += 4) {
+        F won = {}, paid = {}; V present = {};
+        for (int v = gy; v < gy + 4; v++) {
+            V sign = x[v] >> 31, a = (x[v] ^ sign) - sign; U q = (__builtin_convertvector(a, U) * uint32_t(scale) + offset) >> qbits; l[v] = __builtin_convertvector(q, V); V there = l[v] > 0; if (!__builtin_reduce_or(there)) continue;
+            present |= there; F back = __builtin_convertvector(l[v], F) * step; won += back * (2 * __builtin_convertvector(a, F) - back); // what a level takes away from the squared error
+            F bits; memcpy(&bits, PRICES.first[log2n - 2][v], sizeof bits); paid += (F)((V)bits & there);
+            if (__builtin_reduce_or(l[v] > 1)) for (int k = 0; k < N; k++) if (l[v][k] > 1) paid[k] += PRICES.more[std::min(l[v][k], 63)];
+        }
+        if (!__builtin_reduce_or(present)) continue;
+        V stay = {};
+        for (int gx = 0; gx < N; gx += 4) {
+            if (!(present[gx] | present[gx + 1] | present[gx + 2] | present[gx + 3])) continue;
+            float w = won[gx] + won[gx + 1] + won[gx + 2] + won[gx + 3], b = paid[gx] + paid[gx + 1] + paid[gx + 2] + paid[gx + 3] + float(BITS_GROUP);
+            if (w >= lambda * b) { total_won += w; total_paid += b; any = true; for (int k = gx; k < gx + 4; k++) stay[k] = -1; }
+        }
+        for (int v = gy; v < gy + 4; v++) l[v] &= stay;
     }
-    if (total_won < lambda * total_paid) return false;
+    if (!any || total_won < lambda * total_paid) return false;
     for (int v = 0; v < N; v++) {
-        V sign = x[v] >> 31, lv; memcpy(&lv, l + v * N, sizeof lv); lv = (lv ^ sign) - sign;
+        V sign = x[v] >> 31, lv = (l[v] ^ sign) - sign;
         S out = __builtin_convertvector(lv, S); memcpy(levels + v * stride, &out, sizeof out); if (__builtin_reduce_or(lv)) rows = v + 1; x[v] = limited<V>((lv * mul + (1 << s1 >> 1)) >> s1);
     }
     if (!rows) return false;
@@ -110,24 +126,49 @@ int hadamard_8(const int16_t *d) {
     }
     int s = 0; for (auto &v : r) s += int(vaddlvq_s16(vabsq_s16(v))); return s / 4;
 }
+// The same prediction as intra_predict, a vector at a time. The directions that go across come out transposed
+// (`turned`), which is all the comparison of candidates needs.
+struct Line { int16_t e[65], smooth[65]; };
+bool predict(const Line &line, int mode, int n, bool luma, int16_t *out) {
+    const int16_t *e = luma && intra_smooths(mode, n) ? line.smooth : line.e, *top = e + 2 * n + 1; if (mode < 2) { intra_predict(e, mode, n, luma, out); return false; }
+    bool vertical = mode >= 18; int angle = INTRA_ANGLE[mode], last = (n * angle) >> 5; int16_t space[16 + 1 + 32 + 8], *ref = space + 16;
+    if (vertical) memcpy(ref, top - 1, size_t(angle < 0 ? n + 1 : 2 * n + 1) * 2); else for (int i = 0, k = angle < 0 ? n : 2 * n; i <= k; i++) ref[i] = e[2 * n - i];
+    if (last < -1) { int inv = INTRA_INVERSE[mode - 11], side = vertical ? 1 : -1; for (int i = last; i < 0; i++) ref[i] = e[2 * n - side * ((i * inv + 128) >> 8)]; }
+    for (int a = 0; a < n; a++) {
+        int at = (a + 1) * angle, f = at & 31; const int16_t *r = ref + (at >> 5) + 1; int16_t *o = out + a * 16;
+        if (n == 4) vst1_s16(o, vrshr_n_s16(vmla_n_s16(vmul_n_s16(vld1_s16(r), int16_t(32 - f)), vld1_s16(r + 1), int16_t(f)), 5));
+        else for (int b = 0; b < n; b += 8) vst1q_s16(o + b, vrshrq_n_s16(vmlaq_n_s16(vmulq_n_s16(vld1q_s16(r + b), int16_t(32 - f)), vld1q_s16(r + b + 1), int16_t(f)), 5));
+    }
+    if (!angle && luma) for (int i = 0, side = vertical ? 1 : -1; i < n; i++) out[i * 16] = int16_t(clip_pixel(ref[1] + ((e[2 * n - side * (i + 1)] - e[2 * n]) >> 1)));
+    return !vertical;
+}
+void turn(int16_t *m, int n) { // transposes an n x n block in place
+    for (int by = 0; by < n; by += 4) for (int bx = by; bx < n; bx += 4) {
+        auto load = [&](int y, int x) { int16x4x4_t v; for (int i = 0; i < 4; i++) v.val[i] = vld1_s16(m + (y + i) * 16 + x); int16x4x2_t a = vtrn_s16(v.val[0], v.val[1]), b = vtrn_s16(v.val[2], v.val[3]); int32x2x2_t c = vtrn_s32(vreinterpret_s32_s16(a.val[0]), vreinterpret_s32_s16(b.val[0])), d = vtrn_s32(vreinterpret_s32_s16(a.val[1]), vreinterpret_s32_s16(b.val[1]));
+            v.val[0] = vreinterpret_s16_s32(c.val[0]); v.val[1] = vreinterpret_s16_s32(d.val[0]); v.val[2] = vreinterpret_s16_s32(c.val[1]); v.val[3] = vreinterpret_s16_s32(d.val[1]); return v; };
+        int16x4x4_t a = load(by, bx), b = load(bx, by); for (int i = 0; i < 4; i++) { vst1_s16(m + (bx + i) * 16 + by, a.val[i]); vst1_s16(m + (by + i) * 16 + bx, b.val[i]); }
+    }
+}
+void subtract(const int16_t *a, const int16_t *b, int n, int16_t *out) { if (n == 4) for (int y = 0; y < 4; y++) vst1_s16(out + y * 16, vsub_s16(vld1_s16(a + y * 16), vld1_s16(b + y * 16))); else for (int y = 0; y < n; y++) for (int x = 0; x < n; x += 8) vst1q_s16(out + y * 16 + x, vsubq_s16(vld1q_s16(a + y * 16 + x), vld1q_s16(b + y * 16 + x))); }
 const double BITS_PREDICTED = 2, BITS_OTHER = 5.5;
 // The GPU looked at the source; here the real neighbours are known, so the likely directions are compared once more.
-int refine(const Plane &p, const Block &b, int mbw, int mbh, int guess, const int *likely, double lambda) {
-    int16_t e[65], smooth[65], pred[256], d[256]; neighbours(p, b, mbw, mbh, e); intra_smooth(e, smooth, b.n); int n = b.n; const uint8_t *s = p.src + (b.ctby * 4 + b.qy) * 4 * p.stride + (b.ctbx * 4 + b.qx) * 4;
-    double best = 1e30; int mode = guess; uint64_t tried = 0;
+int refine(const Line &line, const int16_t *source, int n, int guess, const int *likely, float lambda) {
+    int16_t turned[256], pred[256], d[256]; bool have_turned = false; float best = 1e30f; int mode = guess; uint64_t tried = 0;
     auto test = [&](int m) {
-        if (m < 0 || m >= INTRA_MODES || tried >> m & 1) return; tried |= uint64_t(1) << m; intra_predict(intra_smooths(m, n) ? smooth : e, m, n, true, pred);
-        for (int y = 0; y < n; y++) { int16_t row[16]; read_row(s + y * p.stride, 1, n, row); for (int x = 0; x < n; x += 4) vst1_s16(d + y * 16 + x, vsub_s16(vld1_s16(row + x), vld1_s16(pred + y * 16 + x))); }
-        int c = 0; if (n == 4) c = hadamard_4(d); else for (int y = 0; y < n; y += 8) for (int x = 0; x < n; x += 8) c += hadamard_8(d + y * 16 + x);
-        double cost = c + lambda * (m == likely[0] || m == likely[1] || m == likely[2] ? BITS_PREDICTED : BITS_OTHER); if (cost < best) { best = cost; mode = m; }
+        if (m >= INTRA_MODES || tried >> m & 1) return; tried |= uint64_t(1) << m; const int16_t *s = source;
+        if (predict(line, m, n, true, pred)) { if (!have_turned) { for (int y = 0; y < n; y++) memcpy(turned + y * 16, source + y * 16, size_t(n) * 2); turn(turned, n); have_turned = true; } s = turned; }
+        subtract(s, pred, n, d); int c = 0; if (n == 4) c = hadamard_4(d); else for (int y = 0; y < n; y += 8) for (int x = 0; x < n; x += 8) c += hadamard_8(d + y * 16 + x);
+        float cost = float(c) + lambda * float(m == likely[0] || m == likely[1] || m == likely[2] ? BITS_PREDICTED : BITS_OTHER); if (cost < best) { best = cost; mode = m; }
     };
     test(guess); for (int i = 0; i < 3; i++) test(likely[i]); if (guess >= 2) { if (guess > 2) test(guess - 1); test(guess + 1); } return mode;
 }
-bool block(const Plane &p, const Block &b, int mbw, int mbh, int mode, bool luma, int16_t *levels, int stride, int qp) {
-    int16_t e[65], smooth[65], pred[256], res[256]; neighbours(p, b, mbw, mbh, e); const int16_t *line = e; if (luma && intra_smooths(mode, b.n)) { intra_smooth(e, smooth, b.n); line = smooth; }
-    intra_predict(line, mode, b.n, luma, pred); int o = (b.ctby * 4 + b.qy) * p.unit * p.stride + (b.ctbx * 4 + b.qx) * p.unit * p.px, n = b.n; const uint8_t *s = p.src + o; uint8_t *d = p.rec + o;
-    for (int y = 0; y < n; y++) { int16_t row[16]; read_row(s + y * p.stride, p.px, n, row); for (int x = 0; x < n; x += 4) vst1_s16(res + y * 16 + x, vsub_s16(vld1_s16(row + x), vld1_s16(pred + y * 16 + x))); }
-    bool coded = code_block(n, res, levels, stride, qp, luma && n == 4);
+// Predicts, codes and reconstructs one block. For luma, `likely` asks for the comparison above and `mode` is changed to its winner.
+bool block(const Plane &p, const Block &b, int mbw, int mbh, int &mode, const int *likely, float lambda, int16_t *levels, int stride, int qp) {
+    bool luma = likely != nullptr; int n = b.n, o = (b.ctby * 4 + b.qy) * p.unit * p.stride + (b.ctbx * 4 + b.qx) * p.unit * p.px; const uint8_t *s = p.src + o; uint8_t *d = p.rec + o; int16_t source[256], pred[256], res[256]; Line line;
+    neighbours(p, b, mbw, mbh, line.e); for (int y = 0; y < n; y++) read_row(s + y * p.stride, p.px, n, source + y * 16);
+    if (luma) { if (n > 4) intra_smooth(line.e, line.smooth, n); mode = refine(line, source, n, mode, likely, lambda); }
+    if (predict(line, mode, n, luma, pred)) turn(pred, n);
+    subtract(source, pred, n, res); bool coded = code_block(n, res, levels, stride, qp, luma && n == 4);
     for (int y = 0; y < n; y++) for (int x = 0; x < n; x += 4) {
         int16x4_t v = vld1_s16(pred + y * 16 + x); if (coded) v = vadd_s16(v, vld1_s16(res + y * 16 + x)); uint8x8_t u = vqmovun_s16(vcombine_s16(v, v)); uint8_t *w = d + y * p.stride + x * p.px;
         if (p.px == 1) vst1_lane_u32((uint32_t *)w, vreinterpret_u32_u8(u), 0); else { w[0] = vget_lane_u8(u, 0); w[2] = vget_lane_u8(u, 1); w[4] = vget_lane_u8(u, 2); w[6] = vget_lane_u8(u, 3); }
@@ -149,16 +190,15 @@ void reconstruct_hevc_intra(const uint8_t *src, uint8_t *rec, Macroblock *mbs, H
         c.split = parts < double(pick[CHOICE_16] >> 6) + SIDE_BITS_16 * l; if (!c.split) c.quarters = 0;
         for (int b = 0; b < 16; b++) { int q = (b >> 3) * 2 + ((b & 3) >> 1); c.modes[b] = uint8_t((!c.split ? pick[CHOICE_16] : c.quarters >> q & 1 ? pick[CHOICE_4 + b] : pick[CHOICE_8 + q]) & 63); }
         auto chroma = [&](int qx, int qy, int n, int bits) {
-            int o = qy * 2 * 8 + qx * 2; if (block(cb, {X, Y, qx, qy, n}, mbw, mbh, c.modes[qy * 4 + qx], false, k + COEF_HEVC_CHROMA + o, 8, qpc)) m.modes[0] |= uint32_t(bits);
-            if (block(cr, {X, Y, qx, qy, n}, mbw, mbh, c.modes[qy * 4 + qx], false, k + COEF_HEVC_CHROMA + 64 + o, 8, qpc)) m.modes[0] |= uint32_t(bits) << 4; };
-        auto better = [&](int bx, int by, int n) {
-            int px = X * 4 + bx, py = Y * 4 + by, a = px ? map[size_t(py * row + px - 1)] : INTRA_DC, up = by ? map[size_t((py - 1) * row + px)] : INTRA_DC, q[3]; likely_modes(a, up, q); int m = refine(y, {X, Y, bx, by, n}, mbw, mbh, c.modes[by * 4 + bx], q, l);
-            for (int yy = 0; yy < n / 4; yy++) for (int xx = 0; xx < n / 4; xx++) { c.modes[(by + yy) * 4 + bx + xx] = uint8_t(m); map[size_t((py + yy) * row + px + xx)] = uint8_t(m); } return m; };
-        if (!c.split) { better(0, 0, 16); if (block(y, {X, Y, 0, 0, 16}, mbw, mbh, c.modes[0], true, k, 16, qp)) m.nonzero = 0xffff; chroma(0, 0, 8, 15); }
+            int o = qy * 2 * 8 + qx * 2, mode = c.modes[qy * 4 + qx]; if (block(cb, {X, Y, qx, qy, n}, mbw, mbh, mode, nullptr, 0, k + COEF_HEVC_CHROMA + o, 8, qpc)) m.modes[0] |= uint32_t(bits);
+            if (block(cr, {X, Y, qx, qy, n}, mbw, mbh, mode, nullptr, 0, k + COEF_HEVC_CHROMA + 64 + o, 8, qpc)) m.modes[0] |= uint32_t(bits) << 4; };
+        auto part = [&](int bx, int by, int n) { // luma: `n` samples each way at 4x4 block (bx, by)
+            int px = X * 4 + bx, py = Y * 4 + by, likely[3], mode = c.modes[by * 4 + bx]; likely_modes(px ? map[size_t(py * row + px - 1)] : INTRA_DC, by ? map[size_t((py - 1) * row + px)] : INTRA_DC, likely); // above the CTB counts as DC
+            if (block(y, {X, Y, bx, by, n}, mbw, mbh, mode, likely, float(l), k + by * 64 + bx * 4, 16, qp)) m.nonzero |= (n == 16 ? 0xffffu : n == 8 ? 0x33u : 1u) << (by * 4 + bx);
+            for (int yy = 0; yy < n / 4; yy++) for (int xx = 0; xx < n / 4; xx++) c.modes[(by + yy) * 4 + bx + xx] = map[size_t((py + yy) * row + px + xx)] = uint8_t(mode); };
+        if (!c.split) { part(0, 0, 16); chroma(0, 0, 8, 15); }
         else for (int q = 0; q < 4; q++) {
-            int qx = (q & 1) * 2, qy = (q >> 1) * 2;
-            if (c.quarters >> q & 1) for (int i = 0; i < 4; i++) { int bx = qx + (i & 1), by = qy + (i >> 1); better(bx, by, 4); if (block(y, {X, Y, bx, by, 4}, mbw, mbh, c.modes[by * 4 + bx], true, k + by * 64 + bx * 4, 16, qp)) m.nonzero |= 1u << (by * 4 + bx); }
-            else if (better(qx, qy, 8), block(y, {X, Y, qx, qy, 8}, mbw, mbh, c.modes[qy * 4 + qx], true, k + qy * 64 + qx * 4, 16, qp)) m.nonzero |= 0x33u << (qy * 4 + qx);
+            int qx = (q & 1) * 2, qy = (q >> 1) * 2; if (c.quarters >> q & 1) for (int i = 0; i < 4; i++) part(qx + (i & 1), qy + (i >> 1), 4); else part(qx, qy, 8);
             chroma(qx, qy, 4, 1 << q);
         }
         m.mode = c.split;
