@@ -141,5 +141,6 @@ const std::vector<uint8_t> &Vp8::frame(const Macroblock *mbs, const Vp8Intra *in
     if (key) { const uint8_t start[7] = {0x9d, 0x01, 0x2a, uint8_t(s.width), uint8_t(s.width >> 8), uint8_t(s.height), uint8_t(s.height >> 8)}; out.insert(out.end(), start, start + 7); }
     out.insert(out.end(), head.out.begin(), head.out.end()); for (size_t i = 0; i < parts.size(); i++) { write_tokens(found[i], parts[i]); parts[i].finish(); }
     for (size_t i = 0; i + 1 < parts.size(); i++) for (int k = 0; k < 3; k++) out.push_back(uint8_t(parts[i].out.size() >> k * 8));
-    for (auto &p : parts) out.insert(out.end(), p.out.begin(), p.out.end()); return out;
+    for (auto &p : parts) out.insert(out.end(), p.out.begin(), p.out.end());
+    return out;
 }

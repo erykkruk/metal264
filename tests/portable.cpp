@@ -12,7 +12,8 @@ static int roll(int n) { state = state * 1664525u + 1013904223u; return int((sta
 static uint64_t hash(uint64_t h, const void *data, size_t size) { const uint8_t *p = static_cast<const uint8_t *>(data); for (size_t i = 0; i < size; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
 int main() {
     const int MBW = 24, MBH = 44, W = MBW * 16, H = MBH * 16, N = MBW * MBH; Vp8 coder({W - 6, H - 10, MBW, MBH, true}); std::vector<uint8_t> source(size_t(W * H * 3 / 2)), picture(source.size() + 16); std::vector<Macroblock> mbs(static_cast<size_t>(N)); std::vector<Vp8Intra> intra(static_cast<size_t>(N)); std::vector<int16_t> coefs(size_t(N * COEF_PER_MB)); std::vector<uint32_t> choice(size_t(N * VP8_CHOICES));
-    for (int y = 0; y < H * 3 / 2; y++) for (int x = 0; x < W; x++) source[size_t(y * W + x)] = uint8_t(((x * 3 + y * 5) >> 2) + roll(1 + (x * y >> 9) % 40)); uint64_t h = 14695981039346656037ull;
+    for (int y = 0; y < H * 3 / 2; y++) for (int x = 0; x < W; x++) source[size_t(y * W + x)] = uint8_t(((x * 3 + y * 5) >> 2) + roll(1 + (x * y >> 9) % 40));
+    uint64_t h = 14695981039346656037ull;
     for (int f = 0; f < 6; f++) {
         bool key = f == 0; int qp = 24 + f * 4;
         for (int i = 0; i < N; i++) {
