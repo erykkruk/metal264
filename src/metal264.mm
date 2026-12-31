@@ -140,21 +140,24 @@ static FrameParams frame_params(const m264_encoder *e) { return {e->w, e->h, e->
 // One serial encoder: every dispatch sees the results of the one before.
 static void encode_picture(m264_encoder *e, id<MTLComputeCommandEncoder> c) {
     const Context &g = context(e->cfg.codec); int ref = e->cur, cur = e->cur ^ 1; FrameParams p = frame_params(e); *(uint32_t *)e->count.contents = 0;
-    id<MTLBuffer> bind[] = {e->source[cur], e->rec[ref], e->rec[cur], e->mbs[cur], e->count, e->list, e->coefs, e->mbs[ref], nil, e->indirect, e->choice, e->source[ref]};
+    id<MTLBuffer> bind[] = {e->source[cur], e->rec[ref], e->rec[cur], nil, e->count, e->list, nil, e->mbs[ref], nil, e->indirect, e->choice, e->source[ref]};
     for (int i = 0; i < 12; i++) if (bind[i]) [c setBuffer:bind[i] offset:0 atIndex:NSUInteger(i + 1)];
     [c setBytes:&p length:sizeof p atIndex:0]; MTLSize group = MTLSizeMake(32, 1, 1), one = MTLSizeMake(1, 1, 1);
     if (e->idr) {
         if (e->hevc) for (NSUInteger i = 0; i < 2; i++) [c setThreadgroupMemoryLength:16 * 17 * 2 atIndex:i]; // the neighbours of sixteen 4x4 blocks are the most
         [c setComputePipelineState:g.choose_intra]; if (e->cavlc) [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw) * 4, NSUInteger(e->mbh) * 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)]; else [c dispatchThreadgroups:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:group];
-        [c setComputePipelineState:g.prepare_intra]; [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
-        return;
     }
-    [c setComputePipelineState:g.classify]; [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
+    // On M1 with shader validation, binding the macroblocks and coefficients before earlier
+    // dispatches can lose their writes. Bind each output at the first pass that uses it.
+    [c setComputePipelineState:e->idr ? g.prepare_intra : g.classify]; [c setBuffer:e->mbs[cur] offset:0 atIndex:4];
+    [c dispatchThreads:MTLSizeMake(NSUInteger(e->mbw), NSUInteger(e->mbh), 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
+    if (e->idr) return;
     [c setComputePipelineState:g.args]; [c dispatchThreads:one threadsPerThreadgroup:one];
     if (e->cavlc) for (NSUInteger i = 0; i < 3; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){20 * 19 * 4 * 4, 20 * 24 * 4, 384}[i] atIndex:i];
     if (e->vp8) for (NSUInteger i = 0; i < 3; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){23 * 16 * 3 * 4, 384, 64}[i] atIndex:i];
     if (e->hevc) for (NSUInteger i = 0; i < 5; i++) [c setThreadgroupMemoryLength:(const NSUInteger[]){4 * 3 * 17 * 8 * 4, 1024, 1024, 3072, 1536}[i] atIndex:i];
-    [c setComputePipelineState:g.inter]; [c dispatchThreadgroupsWithIndirectBuffer:e->indirect indirectBufferOffset:0 threadsPerThreadgroup:group];
+    [c setComputePipelineState:g.inter]; [c setBuffer:e->coefs offset:0 atIndex:7];
+    [c dispatchThreadgroupsWithIndirectBuffer:e->indirect indirectBufferOffset:0 threadsPerThreadgroup:group];
 }
 // The filter of HEVC runs on the GPU after the entropy coder has settled every QP. Nobody waits for it: the next
 // picture is encoded on the same queue, and Metal keeps the order.
